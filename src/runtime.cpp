@@ -392,10 +392,11 @@ int quantWeights(fs::path model_path) {
   std::string output_header_text = output_header.dump();
   output_header_text.append((8 - output_header_text.size() % 8) % 8, ' ');
   uint64_t output_header_size = output_header_text.size();
-
-  std::ofstream file("quantized.safetensor", std::ios::binary);
+  std::string output_path = model_path.string();
+  output_path.insert(output_path.rfind('.'), "_quantize");
+  std::ofstream file(output_path, std::ios::binary);
   if(!file.is_open()) {
-    std::cerr << "Cannot open quantized.safetensor for writing\n";
+    std::cerr << "Cannot open file for writing\n";
     return 1;
   }
 
@@ -415,16 +416,12 @@ int quantWeights(fs::path model_path) {
 
 
 
-int loadWeights_quantized(QuantizedWeights &quantized_weights,
-                          fs::path model_path) {
+int loadWeights_quantized(QuantizedWeights &quantized_weights, fs::path quantized_path) {
   if (checkGPUStatus())
     return 1;
 
-  fs::path quantized_path = "quantized.safetensor";
-  if (!fs::exists(quantized_path)) {
-    if (quantWeights(model_path))
-      return 1;
-  }
+
+
 
   std::ifstream safetensors_file(quantized_path, std::ios::binary);
   if (!safetensors_file.is_open()) {

@@ -70,6 +70,7 @@ static int loadPrompts(const fs::path& path, Config& cfg) {
 ParseResult parseArgs(int argc, char* argv[], Config& cfg) {
   std::vector<std::string> positional;
   bool missing_value = false;
+  bool quantize_save = false;
 
   for(int i=1; i<argc; i++) {
     std::string arg = argv[i];
@@ -88,9 +89,7 @@ ParseResult parseArgs(int argc, char* argv[], Config& cfg) {
         usage(argv[0]);
         return ParseResult::Exit;
       } else if(arg == "--quantize_save") {
-        quantWeights(fs::path(argv[1]));
-        std::cout << "Quantization complete. Saved as quantized.safetensor\n";
-        return ParseResult::Exit;
+        quantize_save = true;
       } else if(arg == "--max-new-tokens") {
         std::string v = value("--max-new-tokens");
         if(!v.empty()) cfg.max_new_tokens = std::stoi(v);
@@ -124,6 +123,18 @@ ParseResult parseArgs(int argc, char* argv[], Config& cfg) {
     }
 
     if(missing_value) return ParseResult::Error;
+  }
+
+  if(quantize_save) {
+    if(positional.empty()) {
+      std::cerr << "--quantize_save requires a model path\n";
+      return ParseResult::Error;
+    }
+    if(quantWeights(fs::path(positional[0]))) {
+      return ParseResult::Error;
+    }
+    std::cout << "Quantization complete.\n";
+    return ParseResult::Exit;
   }
 
   if(positional.size() < 2 || positional.size() > 3) {
