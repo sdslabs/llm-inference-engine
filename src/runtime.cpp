@@ -255,6 +255,11 @@ void addHeaderEntry(const std::string& name,const json& header_json, const std::
   }
 }
 
+
+void addPaddingHeader(size_t offset, std::vector<header_entry>& header_package) {
+  header_package.push_back({"__padding__." + std::to_string(offset), "U8", {1}, {offset, offset + 1}});
+}
+
 int quantWeights(fs::path model_path) {
   std::ifstream safetensors_file(model_path, std::ios_base::binary);
   if(!safetensors_file.is_open()) {
@@ -288,6 +293,7 @@ int quantWeights(fs::path model_path) {
   std::vector<char> model_weights_cpu;
   std::vector<char> qt_model_weights_cpu;
   std::vector<fp32> scales;
+  std::vector<header_entry> header_package;
   model_weights_cpu.resize(max_offset);
   safetensors_file.read(model_weights_cpu.data(), max_offset);
 
@@ -326,15 +332,20 @@ int quantWeights(fs::path model_path) {
     size_t post_ln_bytes = (post_layer_end - post_layer_start);
     size_t ln_bytes = (layer_end - layer_start);
 
-    // CHECK
-    if(qt_model_weights_cpu.size() % alignof(bf16)) qt_model_weights_cpu.push_back(0);
+    if(qt_model_weights_cpu.size() % alignof(bf16)) {
+      addPaddingHeader(qt_model_weights_cpu.size(), header_package);
+      qt_model_weights_cpu.push_back(0);
+    }
 
     size_t offset = qt_model_weights_cpu.size();
     quantized_offsets["model.layers." + std::to_string(i) + ".input_layernorm.weight"] = {offset, offset + ln_bytes};
     qt_model_weights_cpu.resize(offset + ln_bytes);
     std::memcpy(qt_model_weights_cpu.data() + offset, model_weights_cpu.data() + layer_start, ln_bytes);
 
-    if(qt_model_weights_cpu.size() % alignof(bf16)) qt_model_weights_cpu.push_back(0);
+    if(qt_model_weights_cpu.size() % alignof(bf16)) {
+      addPaddingHeader(qt_model_weights_cpu.size(), header_package);
+      qt_model_weights_cpu.push_back(0);
+    }
     offset = qt_model_weights_cpu.size();
     quantized_offsets["model.layers." + std::to_string(i) + ".post_attention_layernorm.weight"] = {offset, offset + post_ln_bytes};
     qt_model_weights_cpu.resize(offset + post_ln_bytes);
@@ -346,7 +357,10 @@ int quantWeights(fs::path model_path) {
   size_t embed_start = static_cast<size_t>(embed_tensor["data_offsets"][0]);
   size_t embed_end = static_cast<size_t>(embed_tensor["data_offsets"][1]);
   size_t embed_bytes = embed_end - embed_start;
-  if(qt_model_weights_cpu.size() % alignof(bf16)) qt_model_weights_cpu.push_back(0);
+  if(qt_model_weights_cpu.size() % alignof(bf16)) {
+    addPaddingHeader(qt_model_weights_cpu.size(), header_package);
+    qt_model_weights_cpu.push_back(0);
+  }
   size_t embed_offset = qt_model_weights_cpu.size();
   quantized_offsets["model.embed_tokens.weight"] = {embed_offset, embed_offset + embed_bytes};
   qt_model_weights_cpu.resize(embed_offset + embed_bytes);
@@ -356,14 +370,14 @@ int quantWeights(fs::path model_path) {
   size_t norm_start = static_cast<size_t>(norm_tensor["data_offsets"][0]);
   size_t norm_end = static_cast<size_t>(norm_tensor["data_offsets"][1]);
   size_t norm_bytes = norm_end - norm_start;
-  if(qt_model_weights_cpu.size() % alignof(bf16)) qt_model_weights_cpu.push_back(0);
+  if(qt_model_weights_cpu.size() % alignof(bf16)) {
+    addPaddingHeader(qt_model_weights_cpu.size(), header_package);
+    qt_model_weights_cpu.push_back(0);
+  }
   size_t norm_offset = qt_model_weights_cpu.size();
   quantized_offsets["model.norm.weight"] = {norm_offset, norm_offset + norm_bytes};
   qt_model_weights_cpu.resize(norm_offset + norm_bytes);
   std::memcpy(qt_model_weights_cpu.data() + norm_offset, model_weights_cpu.data() + norm_start, norm_bytes);
-
-  std::vector<header_entry> header_package;
-
 
   addHeaderEntry("model.embed_tokens.weight", header_json, quantized_offsets, scale_offsets, qt_model_weights_cpu.size(), header_package);
   addHeaderEntry("model.norm.weight", header_json, quantized_offsets, scale_offsets, qt_model_weights_cpu.size(), header_package);
