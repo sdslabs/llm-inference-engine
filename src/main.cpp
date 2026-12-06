@@ -63,7 +63,7 @@ public:
   }
 };
 
-// Message format for Llama 3.2 chat header 
+// Message format for Llama 3.2 chat header
 std::string apply_chat_template(const json& messages) {
   std::string prompt = "";
   for(const auto& msg: messages) {
@@ -79,6 +79,7 @@ void run_engine_loop (
   const Config& cfg,
   const ModelConfig& model_cfg,
   Weights& weights,
+  QuantizedWeights& quantized_weights,
   cublasHandle_t cublas_handle,
   Buffers& buf,
   tokenizers::Tokenizer* tokenizer,
@@ -112,8 +113,8 @@ void run_engine_loop (
 
       int prompt_len = req.tokens.size();
 
-      prefill(req.tokens, prompt_len, s, cfg, weights, cublas_handle, buf, slots);
-      
+      prefill(req.tokens, prompt_len, s, cfg, weights, quantized_weights, cublas_handle, buf, slots);
+
       if(!slots[s].active) {
         if(req.on_token) {
           req.on_token("\n[Error: Request dropped during prefill (likely exceeds max context length)]", true);
@@ -130,9 +131,9 @@ void run_engine_loop (
       slots[s].arrival_time = req.arrival_time;
 
       recorder.onPrefill(s, slots[s]);
-      
+
       std::cerr << "[Engine] Slot " << s << " prefilled " << prompt_len << " tokens\n";
-      
+
       const char* reason = finishReason(slots[s], req.max_tokens);
 
       if(!slots[s].generated.empty() && slots[s].on_token_callback) {
@@ -157,7 +158,7 @@ void run_engine_loop (
       continue;
     }
 
-    decode(slots, cfg, weights, cublas_handle, buf);
+    decode(slots, cfg, weights, quantized_weights, cublas_handle, buf);
 
     recorder.onDecodeStep(slots);
 
@@ -223,25 +224,30 @@ int main(int argc, char* argv[]) {
   if(loadModelConfig(model_cfg, cfg.model_path)) return 1;
   setStopTokens(model_cfg.stop_token_ids);
   setRmsNormEps(model_cfg.rms_norm_eps);
-  
-  Weights weights;
-  if(loadWeights(weights, cfg.model_path)) return 1;
+
+  Weights weights{};
+  QuantizedWeights quantized_weights{};
+  if(cfg.quantized_weights) {
+    if(loadWeights_quantized(quantized_weights, cfg.model_path)) return 1;
+  } else {
+    if(loadWeights(weights, cfg.model_path)) return 1;
+  }
 
   cublasHandle_t cublas_handle;
   cublasCreate(&cublas_handle);
-  
+
   init_rope_frequencies(model_cfg.head_dim, MAX_SEQ_LEN, model_cfg.rope_theta,
     model_cfg.rope_factor, model_cfg.rope_low_freq_factor,
     model_cfg.rope_high_freq_factor,
     model_cfg.rope_original_max_position);
-    
+
   Buffers buf;
-  if(buf.allocate(cfg.score_mode)) return 1;
-    
+  if(buf.allocate(cfg.score_mode, cfg.quantized_weights)) return 1;
+
   if(cfg.score_mode) {
     std::cerr << "Running in Scoring Mode\n";
     Recorder recorder(*out);
-      
+
     int prompt_idx = 0;
     for(const auto& prompt_text: cfg.prompts) {
       std::string id = std::to_string(prompt_idx++);
@@ -250,7 +256,7 @@ int main(int argc, char* argv[]) {
       if(tokens.empty() || tokens[0] != model_cfg.bos_token_id) {
         tokens.insert(tokens.begin(), model_cfg.bos_token_id);
       }
-        
+
       int len = (int)tokens.size();
       if(len > MAX_PROMPT_LEN) {
         std::cerr << cfg.prompts_path->string() << ": prompt " << id << " encodes to "
@@ -264,7 +270,7 @@ int main(int argc, char* argv[]) {
       }
 
 
-      int num_scored = scoreSequence(tokens, id, weights, cublas_handle, buf, *out);
+      int num_scored = scoreSequence(tokens, id, weights, quantized_weights, cublas_handle, buf, *out);
       if(num_scored > 0) recorder.onScore(num_scored);
     }
 
@@ -279,8 +285,8 @@ int main(int argc, char* argv[]) {
   Recorder recorder(cfg.server_mode ? std::cerr : *out);
 
   // Spawn prefill/decode loop thread
-  std::thread engine_thread(run_engine_loop, std::ref(cfg), std::ref(model_cfg), std::ref(weights), cublas_handle, std::ref(buf), tokenizer.get(), std::ref(recorder));
-  
+  std::thread engine_thread(run_engine_loop, std::ref(cfg), std::ref(model_cfg), std::ref(weights), std::ref(quantized_weights), cublas_handle, std::ref(buf), tokenizer.get(), std::ref(recorder));
+
   if(cfg.server_mode) {
     // Server Mode
     httplib::Server server;
@@ -373,25 +379,25 @@ int main(int argc, char* argv[]) {
   } else {
 
     std::cerr << "Engine started in terminal mode.\n Type a prompt and press Enter (or 'exit' to quit):\n";
-    
+
     // Request handler (terminal stdin for now)
     std::string input_line;
     int req_id = 0;
     while (std::getline(std::cin, input_line)) {
       if(input_line == "exit" || input_line == "quit") break;
       if(input_line.empty()) continue;
-      
+
       ClientRequest req;
       req.id = std::to_string(req_id++);
       req.raw_text = input_line;
       req.tokens = tokenizer->Encode(input_line);
-      
+
       if(req.tokens.empty() || req.tokens[0] != model_cfg.bos_token_id) {
         req.tokens.insert(req.tokens.begin(), model_cfg.bos_token_id);
       }
-      
+
       req.max_tokens = cfg.max_new_tokens;
-      
+
       // what happens when a new token is generated for this request is below
       req.on_token = [](const std::string& token_text, bool is_finished) {
         if(!is_finished) {
@@ -400,12 +406,12 @@ int main(int argc, char* argv[]) {
           std::cout << "\n> " << std::flush;
         }
       };
-      
+
       req.arrival_time = std::chrono::steady_clock::now();
 
       g_request_queue.push(std::move(req));
     }
-    
+
   }
 
 

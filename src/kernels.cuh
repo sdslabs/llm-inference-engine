@@ -2,6 +2,7 @@
 #include <cuda_runtime.h>
 #include <cuda_bf16.h>
 #include <cublas_v2.h>
+#include <cstdint>
 
 using bf16 = __nv_bfloat16;
 
@@ -9,7 +10,7 @@ using bf16 = __nv_bfloat16;
 constexpr int B_TO_MB = 1024 * 1024;
 constexpr int B_TO_GB = 1024 * 1024 * 1024;
 
-// model architecture. 
+// model architecture.
 constexpr int N_LAYERS = 16;
 constexpr int EMBEDDING_LENGTH = 2048;   // model dim, width of the residual stream
 constexpr int E_DIM = EMBEDDING_LENGTH;  // should be Even
@@ -120,6 +121,8 @@ static_assert(MAX_NEW_TOKENS_GENERATED >= 1, "must generate at least one token")
 inline float *d_cos_table = nullptr; // [max_seq_len, head_dim]
 inline float *d_sin_table = nullptr; // [max_seq_len, head_dim]
 
+
+void dequantizeProjection(const int8_t* matrix, const float* scales, bf16* scratch, int rows, int cols, cudaStream_t stream);
 
 // prefill
 void embeddingGather(int* gpu_input_tokens, __nv_bfloat16* gpu_input_embeds, __nv_bfloat16* embed_tokens, int num_input_tokens);

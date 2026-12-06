@@ -97,6 +97,7 @@ struct Buffers {
   bf16* gate = nullptr;
   bf16* up = nullptr;
   bf16* down = nullptr;
+  bf16* projection_scratch = nullptr;   // one dequantized weight matrix
 
   bf16* logits = nullptr;               // one row per active slot, or per prompt token when scoring
   int* gpu_sampled_tokens = nullptr;
@@ -105,6 +106,6 @@ struct Buffers {
   int* gpu_targets = nullptr;           // score mode only
   float* gpu_logprobs = nullptr;        // score mode only
 
-  int allocate(bool score_mode = false);
+  int allocate(bool score_mode = false, bool quantized_weights = false);
   void free();
 };

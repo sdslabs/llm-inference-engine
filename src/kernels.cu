@@ -4,6 +4,24 @@
 #include <mma.h>
 #include <vector>
 
+__global__ void dequantizeProjectionKernel(const int8_t* matrix, const float* scales, bf16* scratch, int count, int cols) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if(i < count) {
+    scratch[i] = __float2bfloat16_rn(static_cast<float>(matrix[i]) * scales[i / cols]);
+  }
+}
+
+void dequantizeProjection(const int8_t* matrix, const float* scales, bf16* scratch, int rows, int cols, cudaStream_t stream) {
+  constexpr int threads = 256;
+  const int count = rows * cols;
+  dequantizeProjectionKernel<<<(count + threads - 1) / threads, threads, 0, stream>>>(matrix, scales, scratch, count, cols);
+
+  cudaError error = cudaGetLastError();
+  if(error != cudaError::cudaSuccess) {
+    std::cerr << "CUDA last error in dequantizeProjection: " << cudaGetErrorString(error) << std::endl;
+  }
+}
+
 __global__ void embeddingGatherKernel(int* gpu_input_tokens, bf16* gpu_input_embeds, bf16* embed_tokens, int num_input_tokens) {
   int workIdx = blockIdx.x*E_DIM + threadIdx.x;
   if(workIdx < num_input_tokens*E_DIM) {
@@ -28,7 +46,7 @@ void setRmsNormEps(float eps) {
 }
 
 __global__ void rmsNormKernel(bf16* input, bf16* output, bf16* norm_weights, int num_tokens, float eps) {
-  __shared__ float rms_vector[E_DIM/2]; // array shared among all threads of a block 
+  __shared__ float rms_vector[E_DIM/2]; // array shared among all threads of a block
 
   int workIdx = threadIdx.x + blockIdx.x*E_DIM;
   if(workIdx < num_tokens*E_DIM) {
@@ -70,7 +88,7 @@ __global__ void softmaxKernel(bf16* input, int num_tokens) {
   m[threadIdx.x] = token;
   d[threadIdx.x] = 1.0f;
   __syncthreads();
-  
+
   // binary tree types
   for(int i=1; i<num_tokens; i*=2) {
     if(threadIdx.x % (i*2) == 0 && threadIdx.x + i < num_tokens) {
@@ -764,4 +782,3 @@ void logProbs(const bf16* logits, const int* targets, float* out_logprobs, int n
     std::cerr << "CUDA last error in logProbs: " << cudaGetErrorString(error) << std::endl;
   }
 }
-

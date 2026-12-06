@@ -513,7 +513,7 @@ int loadWeights_quantized(QuantizedWeights &quantized_weights, fs::path quantize
   return 0;
 }
 
-int Buffers::allocate(bool score_mode) {
+int Buffers::allocate(bool score_mode, bool quantized_weights) {
   // persistent, one independent span per slot
   size_t kv_bytes = (size_t)MAX_SEQUENCES * N_LAYERS * 2 * MAX_SEQ_LEN * KV_DIM * sizeof(bf16);
   cudaMalloc(&kv_cache, kv_bytes);
@@ -563,6 +563,14 @@ int Buffers::allocate(bool score_mode) {
     std::cerr << "Buffer allocation failed\n";
     return 1;
   }
+  if(quantized_weights) {
+    const size_t bytes = (size_t)E_DIM * INTERMEDIATE_DIM * sizeof(bf16);
+    if(cudaMalloc(&projection_scratch, bytes) != cudaSuccess) {
+      std::cerr << "Projection scratch allocation failed\n";
+      free();
+      return 1;
+    }
+  }
   return 0;
 }
 
@@ -575,6 +583,7 @@ void Buffers::free() {
   cudaFree(gpu_k_ptrs); cudaFree(gpu_v_ptrs);
   cudaFree(gpu_q_ptrs); cudaFree(gpu_s_ptrs); cudaFree(gpu_o_ptrs);
   cudaFree(gate); cudaFree(up); cudaFree(down);
+  cudaFree(projection_scratch);
   cudaFree(logits); cudaFree(gpu_sampled_tokens); cudaFree(gpu_rand);
   cudaFree(gpu_targets); cudaFree(gpu_logprobs);
 }

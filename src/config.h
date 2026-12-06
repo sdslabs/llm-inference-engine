@@ -21,6 +21,7 @@ struct Config {
   bool seeded = false;
   bool score_mode = false;
   bool server_mode = false;
+  bool quantized_weights = false;
   std::filesystem::path output_path;
 };
 

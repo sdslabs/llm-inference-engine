@@ -6,5 +6,5 @@
 #include "runtime.h"
 
 int scoreSequence(const std::vector<int>& tokens, const std::string& id,
-                  Weights& weights, cublasHandle_t cublas_handle, Buffers& buf,
-                  std::ostream& out);
+                  Weights& weights, QuantizedWeights& quantized_weights,
+                  cublasHandle_t cublas_handle, Buffers& buf, std::ostream& out);

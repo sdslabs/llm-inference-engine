@@ -28,11 +28,13 @@ void seedSampler(unsigned long long seed);
 const char* finishReason(const SlotState& s, int max_new_tokens);
 
 void forwardPrefill(const std::vector<int>& prompt, int prompt_len, int slot,
-                    Weights& weights, cublasHandle_t cublas_handle, Buffers& buf);
+                    Weights& weights, QuantizedWeights& quantized_weights,
+                    cublasHandle_t cublas_handle, Buffers& buf);
 
 void prefill(std::vector<int>& prompt, int prompt_len, int slot, const Config& cfg,
-             Weights& weights, cublasHandle_t cublas_handle, Buffers& buf,
-             std::vector<SlotState>& slots);
+             Weights& weights, QuantizedWeights& quantized_weights,
+             cublasHandle_t cublas_handle, Buffers& buf, std::vector<SlotState>& slots);
 
 void decode(std::vector<SlotState>& slots, const Config& cfg,
-            Weights& weights, cublasHandle_t cublas_handle, Buffers& buf);
+            Weights& weights, QuantizedWeights& quantized_weights,
+            cublasHandle_t cublas_handle, Buffers& buf);

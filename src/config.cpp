@@ -17,6 +17,7 @@ static void usage(const char* prog) {
     << "  --greedy                 argmax sampling, same as --top-k 1\n"
     << "  --seed <n>               seed the sampler, default nondeterministic\n"
     << "  --score                  emit per token logprobs instead of generating\n"
+    << "  --quantized              load a per-row INT8 checkpoint\n"
     << "  --quantize_save          quantize weights to INT8 and save as safetensor\n"
     << "  --output <file.jsonl>    default stdout\n";
 }
@@ -88,6 +89,8 @@ ParseResult parseArgs(int argc, char* argv[], Config& cfg) {
       if(arg == "--help" || arg == "-h") {
         usage(argv[0]);
         return ParseResult::Exit;
+      } else if(arg == "--quantized") {
+        cfg.quantized_weights = true;
       } else if(arg == "--quantize_save") {
         quantize_save = true;
       } else if(arg == "--max-new-tokens") {
