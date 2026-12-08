@@ -23,6 +23,7 @@
 #include "score.h"
 #include "telemetry.h"
 #include "queue.h"
+#include "block_manager.h"
 
 #include "../external/httplib.h"
 #include "../external/json.hpp"
@@ -85,6 +86,7 @@ void run_engine_loop (
   Recorder& recorder
 ) {
   std::vector<SlotState> slots(MAX_SEQUENCES);
+  BlockManager block_manager(MAX_SEQUENCES, MAX_BLOCKS_PER_SEQ, TOTAL_BLOCKS, buf.gpu_block_table);
 
   auto retire_slot = [&](int s, const char* reason) {
     std::string final_text = tokenizer->Decode(slots[s].generated);
@@ -97,6 +99,7 @@ void run_engine_loop (
     }
 
     std::cerr << "[Engine] Slot " << s << " finished (" << reason << ")\n";
+    block_manager.deallocate(s);
     slots[s] = SlotState{};
   };
 
@@ -111,16 +114,23 @@ void run_engine_loop (
       if(!g_request_queue.pop(req, false)) break;
 
       int prompt_len = req.tokens.size();
-
-      prefill(req.tokens, prompt_len, s, cfg, weights, cublas_handle, buf, slots);
-      
-      if(!slots[s].active) {
+      if(prompt_len > MAX_PROMPT_LEN) {
+        std::cerr << "Prompt of " << prompt_len << " tokens exceeds MAX_PROMPT_LEN\n";
         if(req.on_token) {
           req.on_token("\n[Error: Request dropped during prefill (likely exceeds max context length)]", true);
         }
         std::cerr << "[Engine] Request " << req.id << " dropped during prefill.\n";
         continue;
       }
+      int blocks_required = (prompt_len + BLOCK_TOKEN_COUNT - 1) / BLOCK_TOKEN_COUNT;
+      auto res = block_manager.allocate(s, blocks_required, SlotType::Prefill);
+      if(res == AllocResult::InsufficientBlocks) {
+        g_request_queue.push(std::move(req));
+        break; // since there is not much space left to accomodate prefills, break out of the prefill admission loop and let decodes go through to free up kv cache blocks
+      }
+
+      block_manager.syncBlockTableToGPU(s);
+      prefill(req.tokens, prompt_len, s, cfg, weights, cublas_handle, buf, slots);
 
       slots[s].id = req.id;
       slots[s].prompt_text = req.raw_text;
@@ -156,8 +166,20 @@ void run_engine_loop (
       std::this_thread::sleep_for(std::chrono::milliseconds(2));
       continue;
     }
-
-    decode(slots, cfg, weights, cublas_handle, buf);
+    
+    DecodeBatch decode_batch;
+    for(int s = 0; s < MAX_SEQUENCES; s++) {
+    if(!slots[s].active) continue;
+      decode_batch.active.push_back(s);
+      decode_batch.batch_tokens.push_back(slots[s].last_token);
+      decode_batch.batch_positions.push_back(slots[s].seq_len); // where this token lands in its cache
+      if((slots[s].seq_len) % BLOCK_TOKEN_COUNT == 0) {
+        auto res = block_manager.allocate(s, 1, SlotType::Decode);
+        assert(res == AllocResult::Success);
+      }
+    }
+    block_manager.syncBlockTableToGPU();
+    decode(slots, cfg, weights, cublas_handle, buf, decode_batch);
 
     recorder.onDecodeStep(slots);
 
@@ -229,14 +251,14 @@ int main(int argc, char* argv[]) {
   
   cublasHandle_t cublas_handle;
   cublasCreate(&cublas_handle);
-  
+
   init_rope_frequencies(model_cfg.head_dim, MAX_SEQ_LEN, model_cfg.rope_theta,
-    model_cfg.rope_factor, model_cfg.rope_low_freq_factor,
-    model_cfg.rope_high_freq_factor,
-    model_cfg.rope_original_max_position);
-    
+  model_cfg.rope_factor, model_cfg.rope_low_freq_factor,
+  model_cfg.rope_high_freq_factor,
+  model_cfg.rope_original_max_position);
+
   Buffers buf;
-  if(buf.allocate(cfg.score_mode)) return 1;
+  if(buf.allocate(cfg.score_mode, cfg.vram_percentage, cfg.expected_seq_len)) return 1;    
     
   if(cfg.score_mode) {
     std::cerr << "Running in Scoring Mode\n";
@@ -339,6 +361,7 @@ int main(int argc, char* argv[]) {
 
     std::atomic<int> completed_requests{0};
     int total_requests = static_cast<int>(cfg.prompts.size());
+    std::vector<std::string> generated(total_requests);
 
     for(size_t i{0}; i<cfg.prompts.size(); i++) {
       ClientRequest req;
@@ -351,11 +374,11 @@ int main(int argc, char* argv[]) {
       }
 
       req.max_tokens = cfg.max_new_tokens;
-      req.on_token = [&completed_requests, out](const std::string& token_text, bool is_finished) {
-        if(!is_finished) {
-          *out << token_text << std::flush;
-        } else {
-          *out << "\n" << std::flush;
+      req.on_token = [&completed_requests, &generated, out, i](const std::string& token_text, bool is_finished) {
+        generated[i] += token_text;
+        if(is_finished) {
+          *out << generated[i] << "\n" << std::flush;
+          generated[i].clear();
           completed_requests++;
         }
       };

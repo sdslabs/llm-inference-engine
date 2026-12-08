@@ -195,38 +195,56 @@ int loadWeights(Weights &weights, fs::path model_path) {
   return 0;
 }
 
-int Buffers::allocate(bool score_mode) {
-  // persistent, one independent span per slot
-  size_t kv_bytes = (size_t)MAX_SEQUENCES * N_LAYERS * 2 * MAX_SEQ_LEN * KV_DIM * sizeof(bf16);
+static size_t getFreeVramBytes() {
+    size_t free_bytes = 0, total_bytes = 0;
+    cudaMemGetInfo(&free_bytes, &total_bytes);
+    return free_bytes;
+}
+
+int Buffers::allocate(bool score_mode, int kv_vram_pct, int expected_seq_len) {
+  size_t free_bytes = getFreeVramBytes(); 
+  size_t kv_bytes = (free_bytes / 100) * kv_vram_pct;
+  size_t bytes_per_block = (size_t)N_LAYERS * 2 * KV_SLAB_ELEMS * sizeof(bf16);
+  TOTAL_BLOCKS = kv_bytes / bytes_per_block;
+  if(TOTAL_BLOCKS == 0) {
+    std::cerr << "Insufficient memory for kv cache.\n";
+    return 1;
+  }
+  kv_bytes = TOTAL_BLOCKS * bytes_per_block;
   cudaMalloc(&kv_cache, kv_bytes);
   cudaMemset(kv_cache, 0, kv_bytes);
 
+  int device_id {};
+  cudaGetDevice(&device_id);
+  int sm_count {};
+  cudaDeviceGetAttribute(&sm_count, cudaDevAttrMultiProcessorCount, device_id);
+  int expected_blocks_per_seq = (expected_seq_len + BLOCK_TOKEN_COUNT - 1) / BLOCK_TOKEN_COUNT;
+  MAX_SEQUENCES = std::max(1, std::min(TOTAL_BLOCKS / expected_blocks_per_seq, 4 * sm_count));
+
+  size_t block_table_sz = (size_t)MAX_SEQUENCES * MAX_BLOCKS_PER_SEQ * sizeof(int);
+  cudaMalloc(&gpu_block_table, block_table_sz);
+  cudaMemset(gpu_block_table, 0, block_table_sz);
+
+  size_t max_token_batch_sz = std::max(MAX_PROMPT_LEN ,MAX_SEQUENCES); // will be used to size buffers shared by both the prefill and decode stages
+
   // residual stream scratch
-  cudaMalloc(&gpu_input_tokens, (size_t)MAX_PROMPT_LEN * sizeof(int));
-  cudaMalloc(&gpu_positions,    (size_t)MAX_SEQUENCES * sizeof(int));
-  cudaMalloc(&gpu_slots,        (size_t)MAX_SEQUENCES * sizeof(int));
-  cudaMalloc(&hidden_state,     (size_t)MAX_PROMPT_LEN * E_DIM * sizeof(bf16));
-  cudaMalloc(&rms_norms,        (size_t)MAX_PROMPT_LEN * E_DIM * sizeof(bf16));
+  cudaMalloc(&gpu_input_tokens, max_token_batch_sz * sizeof(int));
+  cudaMalloc(&gpu_positions,    max_token_batch_sz * sizeof(int));
+  cudaMalloc(&gpu_slots,        max_token_batch_sz * sizeof(int));
+  cudaMalloc(&hidden_state,     max_token_batch_sz * E_DIM * sizeof(bf16));
+  cudaMalloc(&rms_norms,        max_token_batch_sz * E_DIM * sizeof(bf16));
 
   // attention scratch
-  cudaMalloc(&q_proj,      (size_t)MAX_PROMPT_LEN * E_DIM * sizeof(bf16));
-  cudaMalloc(&k_proj,      (size_t)MAX_PROMPT_LEN * KV_DIM * sizeof(bf16));
-  cudaMalloc(&v_proj,      (size_t)MAX_PROMPT_LEN * KV_DIM * sizeof(bf16));
-  cudaMalloc(&attn_scores, (size_t)MAX_SEQUENCES * NUM_Q_HEADS * MAX_SEQ_LEN * sizeof(bf16));
-  cudaMalloc(&attn_out,    (size_t)MAX_PROMPT_LEN * E_DIM * sizeof(bf16));
-  cudaMalloc(&o_proj,      (size_t)MAX_PROMPT_LEN * E_DIM * sizeof(bf16));
-
-  size_t batch_ptrs = (size_t)MAX_SEQUENCES * NUM_K_HEADS;
-  cudaMalloc(&gpu_k_ptrs, (size_t)N_LAYERS * batch_ptrs * sizeof(void*));
-  cudaMalloc(&gpu_v_ptrs, (size_t)N_LAYERS * batch_ptrs * sizeof(void*));
-  cudaMalloc(&gpu_q_ptrs, batch_ptrs * sizeof(void*));
-  cudaMalloc(&gpu_s_ptrs, batch_ptrs * sizeof(void*));
-  cudaMalloc(&gpu_o_ptrs, batch_ptrs * sizeof(void*));
+  cudaMalloc(&q_proj,      max_token_batch_sz * E_DIM * sizeof(bf16));
+  cudaMalloc(&k_proj,      max_token_batch_sz * KV_DIM * sizeof(bf16));
+  cudaMalloc(&v_proj,      max_token_batch_sz * KV_DIM * sizeof(bf16));
+  cudaMalloc(&attn_out,    max_token_batch_sz * E_DIM * sizeof(bf16));
+  cudaMalloc(&o_proj,      max_token_batch_sz * E_DIM * sizeof(bf16));
 
   // mlp scratch
-  cudaMalloc(&gate, (size_t)MAX_PROMPT_LEN * INTERMEDIATE_DIM * sizeof(bf16));
-  cudaMalloc(&up,   (size_t)MAX_PROMPT_LEN * INTERMEDIATE_DIM * sizeof(bf16));
-  cudaMalloc(&down, (size_t)MAX_PROMPT_LEN * E_DIM * sizeof(bf16));
+  cudaMalloc(&gate, max_token_batch_sz * INTERMEDIATE_DIM * sizeof(bf16));
+  cudaMalloc(&up,   max_token_batch_sz * INTERMEDIATE_DIM * sizeof(bf16));
+  cudaMalloc(&down, max_token_batch_sz * E_DIM * sizeof(bf16));
 
   // output. decode needs one logit row per active slot, prefill only uses row 0.
   // scoring needs every prompt position at once, which is 128x larger
@@ -245,17 +263,21 @@ int Buffers::allocate(bool score_mode) {
     std::cerr << "Buffer allocation failed\n";
     return 1;
   }
+
+  if(getFreeVramBytes() < (size_t)128 * 1024 * 1024) {
+    std::cerr << "Insufficient headroom left after allocating buffers.\n";
+    return 1;
+  }
+
   return 0;
 }
 
 void Buffers::free() {
-  cudaFree(kv_cache);
+  cudaFree(kv_cache); cudaFree(gpu_block_table);
   cudaFree(gpu_input_tokens); cudaFree(gpu_positions); cudaFree(gpu_slots);
   cudaFree(hidden_state); cudaFree(rms_norms);
   cudaFree(q_proj); cudaFree(k_proj); cudaFree(v_proj);
-  cudaFree(attn_scores); cudaFree(attn_out); cudaFree(o_proj);
-  cudaFree(gpu_k_ptrs); cudaFree(gpu_v_ptrs);
-  cudaFree(gpu_q_ptrs); cudaFree(gpu_s_ptrs); cudaFree(gpu_o_ptrs);
+  cudaFree(attn_out); cudaFree(o_proj);
   cudaFree(gate); cudaFree(up); cudaFree(down);
   cudaFree(logits); cudaFree(gpu_sampled_tokens); cudaFree(gpu_rand);
   cudaFree(gpu_targets); cudaFree(gpu_logprobs);

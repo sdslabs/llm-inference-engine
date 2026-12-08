@@ -29,7 +29,7 @@ private:
 
   std::ostream& out;
   std::chrono::steady_clock::time_point start;
-  SlotTiming timing[MAX_SEQUENCES];
+  std::vector<SlotTiming> timing;
   int completed = 0;
   long long generated_tokens = 0;
   long long scored_tokens = 0;
