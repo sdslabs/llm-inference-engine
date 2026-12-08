@@ -5,7 +5,6 @@
 
 static const char* REQUIRED_KEYS[] = {
     "ARCH",
-    "MAX_SEQUENCES",
     "MAX_PROMPT_LEN",
     "MAX_SEQ_LEN",
     "MAX_NUM_THREAD",
@@ -75,7 +74,6 @@ const char* resolve_cuda_path(void) {
 }
 
 void append_limits(Nob_Cmd* cmd) {
-    nob_cmd_append(cmd, nob_temp_sprintf("-DENGINE_MAX_SEQUENCES=%s", getenv("MAX_SEQUENCES")));
     nob_cmd_append(cmd, nob_temp_sprintf("-DENGINE_MAX_PROMPT_LEN=%s", getenv("MAX_PROMPT_LEN")));
     nob_cmd_append(cmd, nob_temp_sprintf("-DENGINE_MAX_SEQ_LEN=%s", getenv("MAX_SEQ_LEN")));
     nob_cmd_append(cmd, nob_temp_sprintf("-DENGINE_MAX_NUM_THREAD=%s", getenv("MAX_NUM_THREAD")));

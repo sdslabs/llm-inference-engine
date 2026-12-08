@@ -510,7 +510,7 @@ void rope(bf16* input, int num_tokens, int proj_dim) {
 
 
 __global__ void kvCacheScatterKernel(bf16* kv_cache, roPtr<int> block_table, roPtr<bf16> k_proj, roPtr<bf16> v_proj,
-                                     roPtr<int> slots, roPtr<int> positions, int layer) {
+                                     roPtr<int> slots, roPtr<int> positions, int layer, int total_blocks) {
   // one block works to copy one layer's kv cache of one token
   // each thread copies 16 contiguous bytes for k cache and 16 contiguous bytes for v cache
   // thus kv_dim bf16s are divided into (kv_dim * 2 / 16) 16-byte groups which equals the thread count in a block
@@ -528,7 +528,7 @@ __global__ void kvCacheScatterKernel(bf16* kv_cache, roPtr<int> block_table, roP
   const int token_in_block = position % BLOCK_TOKEN_COUNT;
   const int physical_block = block_table[(size_t)slot * MAX_BLOCKS_PER_SEQ + logical_block];
 
-  bf16* physical_block_base = kv_cache + ((size_t)layer * TOTAL_BLOCKS + physical_block) * 2 * KV_SLAB_ELEMS;
+  bf16* physical_block_base = kv_cache + ((size_t)layer * total_blocks + physical_block) * 2 * KV_SLAB_ELEMS;
 
   const size_t in_slab_offset = ((size_t)head_idx * BLOCK_TOKEN_COUNT + token_in_block) * HEAD_DIM + dim_offset;
 
@@ -544,10 +544,10 @@ __global__ void kvCacheScatterKernel(bf16* kv_cache, roPtr<int> block_table, roP
 }
 
 void kvCacheScatter(bf16* kv_cache, roPtr<int> block_table, roPtr<bf16> k_proj, roPtr<bf16> v_proj,
-                    int layer, roPtr<int> slots, roPtr<int> positions, int num_rows) {
+                    int layer, roPtr<int> slots, roPtr<int> positions, int num_rows, int total_blocks) {
   if(num_rows < 1) return;
 
-  kvCacheScatterKernel<<<num_rows, KV_DIM/8>>>(kv_cache, block_table, k_proj, v_proj, slots, positions, layer);
+  kvCacheScatterKernel<<<num_rows, KV_DIM/8>>>(kv_cache, block_table, k_proj, v_proj, slots, positions, layer, total_blocks);
   cudaError error = cudaGetLastError();
   if(error != cudaError::cudaSuccess) {
     std::cerr << "CUDA last error in kvCacheScatter: " << cudaGetErrorString(error) << std::endl;
@@ -555,7 +555,7 @@ void kvCacheScatter(bf16* kv_cache, roPtr<int> block_table, roPtr<bf16> k_proj, 
 }
 
 __global__ void pagedGQAKernel(roPtr<bf16> kv_cache, roPtr<int> block_table, roPtr<bf16> q_proj, bf16* attn_out,
-                               int layer, roPtr<int> slots, roPtr<int> positions) {
+                               int layer, roPtr<int> slots, roPtr<int> positions, int total_blocks) {
   int batch_idx = blockIdx.z;
   int group = blockIdx.y; // which group out of the NUM_K_HEADS gqa groups this block works on
   int seq_len = positions[batch_idx] + 1; // add 1 since decode updates seq_len later but the token has already been added to the kv cache
@@ -578,7 +578,7 @@ __global__ void pagedGQAKernel(roPtr<bf16> kv_cache, roPtr<int> block_table, roP
 
   for(int i = 0; i < seq_len; i++) {
     const int block_idx = block_table[(size_t)slot * MAX_BLOCKS_PER_SEQ + i / BLOCK_TOKEN_COUNT];
-    const bf16* physical_block_base = kv_cache + ((size_t)layer * TOTAL_BLOCKS + block_idx) * 2 * KV_SLAB_ELEMS;
+    const bf16* physical_block_base = kv_cache + ((size_t)layer * total_blocks + block_idx) * 2 * KV_SLAB_ELEMS;
     
     float dot = 0.0f;
     const bf16* k_ptr = physical_block_base + (group * BLOCK_TOKEN_COUNT + i % BLOCK_TOKEN_COUNT) * HEAD_DIM + lane;
@@ -619,11 +619,11 @@ __global__ void pagedGQAKernel(roPtr<bf16> kv_cache, roPtr<int> block_table, roP
 }
 
 void pagedGQA(roPtr<bf16> kv_cache, roPtr<int> block_table, roPtr<bf16> q_proj, bf16* attn_out, int layer,
-              roPtr<int> slots, roPtr<int> positions, int batch_size) {
+              roPtr<int> slots, roPtr<int> positions, int batch_size, int total_blocks) {
   if(batch_size < 1) return;
   dim3 grid_dimensions(1, NUM_K_HEADS, batch_size);
   dim3 block_dimensions(32, GQA_Q_TO_K_RATIO, 1);
-  pagedGQAKernel<<<grid_dimensions, block_dimensions>>>(kv_cache, block_table, q_proj, attn_out, layer, slots, positions);
+  pagedGQAKernel<<<grid_dimensions, block_dimensions>>>(kv_cache, block_table, q_proj, attn_out, layer, slots, positions, total_blocks);
   cudaError error = cudaGetLastError();
   if(error != cudaError::cudaSuccess) {
     std::cerr << "CUDA last error in pagedGQA: " << cudaGetErrorString(error) << std::endl;

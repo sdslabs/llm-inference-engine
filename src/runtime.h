@@ -54,8 +54,6 @@ struct Buffers {
   int* gpu_input_tokens = nullptr;
   int* gpu_positions = nullptr;         // MAX_SEQUENCES, cache position of each row
   int* gpu_slots = nullptr;
-  int* prefill_gpu_positions = nullptr;
-  int* prefill_gpu_slots = nullptr;
   bf16* hidden_state = nullptr;         // carried across all N_LAYERS
   bf16* rms_norms = nullptr;            // rmsNorm output, never in place
 
@@ -76,6 +74,6 @@ struct Buffers {
   int* gpu_targets = nullptr;           // score mode only
   float* gpu_logprobs = nullptr;        // score mode only
 
-  int allocate(bool score_mode = false);
+  int allocate(bool score_mode, int kv_vram_pct, int expected_seq_len);
   void free();
 };

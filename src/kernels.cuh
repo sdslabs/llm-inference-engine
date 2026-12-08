@@ -27,9 +27,6 @@ constexpr int NUM_K_HEADS = 8;
 constexpr int GQA_Q_TO_K_RATIO = 4;            // query head index / this = its K head index
 
 // .env is the only definition of these. nob passes them all as -D defines
-#ifndef ENGINE_MAX_SEQUENCES
-#error "ENGINE_MAX_SEQUENCES not defined, build with ./nob"
-#endif
 #ifndef ENGINE_MAX_PROMPT_LEN
 #error "ENGINE_MAX_PROMPT_LEN not defined, build with ./nob"
 #endif
@@ -59,7 +56,6 @@ constexpr int END_OF_TEXT_TOKEN_ID = 128001; // <|end_of_text|>, stops decode
 constexpr int EOT_ID_TOKEN_ID = 128009;      // <|eot_id|>, stops decode
 
 // sizes fixed arrays and shared memory, so these stay compile time
-constexpr int MAX_SEQUENCES = ENGINE_MAX_SEQUENCES;
 constexpr int MAX_PROMPT_LEN = ENGINE_MAX_PROMPT_LEN;
 constexpr int MAX_SEQ_LEN = ENGINE_MAX_SEQ_LEN;
 constexpr int MAX_NUM_THREAD = ENGINE_MAX_NUM_THREAD;
@@ -67,9 +63,10 @@ constexpr int MAX_TOP_K = ENGINE_MAX_TOP_K;
 constexpr int BLOCK_TOKEN_COUNT = 16; // number of tokens whose kv cache data is stored in one block 
 // the formula used below calculates ceil(MAX_SEQ_LEN / BLOCK_TOKEN_COUNT)
 constexpr int MAX_BLOCKS_PER_SEQ = (MAX_SEQ_LEN + BLOCK_TOKEN_COUNT - 1) / BLOCK_TOKEN_COUNT; // maximum number of blocks allocatable for a user's request
-constexpr int TOTAL_BLOCKS = MAX_SEQUENCES * MAX_BLOCKS_PER_SEQ;
 constexpr size_t KV_SLAB_ELEMS = (size_t)NUM_K_HEADS * BLOCK_TOKEN_COUNT * HEAD_DIM;
 constexpr float INF = 1e18;          // stand in for infinity in the causal mask
+inline int TOTAL_BLOCKS {}; 
+inline int MAX_SEQUENCES {};
 
 // starting values for the CLI flags, overridable per run
 constexpr int MAX_NEW_TOKENS_GENERATED = ENGINE_DEFAULT_MAX_NEW_TOKENS;
@@ -144,9 +141,9 @@ void flashAttentionPrefillWmma(const bf16* q, const bf16* k, const bf16* v,
 // decode
 void ropeDecode(bf16* input, const int* positions, int num_rows, int proj_dim);
 void kvCacheScatter(bf16* kv_cache, roPtr<int> block_table, roPtr<bf16> k_proj, roPtr<bf16> v_proj,
-                    int layer, roPtr<int> slots, roPtr<int> positions, int num_rows);
+                    int layer, roPtr<int> slots, roPtr<int> positions, int num_rows, int total_blocks);
 void pagedGQA(roPtr<bf16> kv_cache, roPtr<int> block_table, roPtr<bf16> q_proj, bf16* attn_out,
-              int layer, roPtr<int> slots, roPtr<int> positions, int batch_size);
+              int layer, roPtr<int> slots, roPtr<int> positions, int batch_size, int total_blocks);
 void topKSample(const bf16* logits, int* sampled_tokens, const float* uniform_rand,
                 int num_rows, int k, float temperature);
 

@@ -9,10 +9,14 @@ FreeStack::FreeStack(int sz) : free_stack_(sz), top_(free_stack_.end() - 1) {
     std::iota(free_stack_.begin(), free_stack_.end(), 0);
 }
 
-[[nodiscard]] AllocResult FreeStack::multipop(int amt, int* dest) {
+[[nodiscard]] AllocResult FreeStack::multipop(int amt, int* dest, SlotType slot_type) {
     assert(amt > 0);
     
-    if(top_ - free_stack_.begin() >= amt - 1) {
+    bool cond;
+    if(slot_type == SlotType::Decode) cond = top_ - free_stack_.begin() >= amt - 1;
+    else if(slot_type == SlotType::Prefill) cond = top_ - free_stack_.begin() - (free_stack_.size() * EMERGENCY_RESERVE_PCTG) / 100 >= amt - 1;
+    
+    if(cond) {
         std::copy(top_ - amt + 1, top_ + 1, dest);
         top_ -= amt;
         return AllocResult::Success;
@@ -30,20 +34,20 @@ void FreeStack::multipush(int amt, int* src) {
     top_ += amt;
 }
 
-BlockManager::BlockManager(int max_sequences, int max_blocks_per_seq, int* gpu_block_table)
-    : free_blocks_(max_sequences * max_blocks_per_seq),
+BlockManager::BlockManager(int max_sequences, int max_blocks_per_seq, int total_blocks, int* gpu_block_table)
+    : free_blocks_(total_blocks),
       max_sequences_(max_sequences),
       max_blocks_per_seq_(max_blocks_per_seq),
       using_count_(max_sequences, 0),
       block_table_(max_sequences * max_blocks_per_seq, 0),
       gpu_block_table_(gpu_block_table) {}
 
-[[nodiscard]] AllocResult BlockManager::allocate(int slot, int amt) { // amt is the number of blocks to allocate
+[[nodiscard]] AllocResult BlockManager::allocate(int slot, int amt, SlotType slot_type) { // amt is the number of blocks to allocate
     assert(slot >= 0 && slot < max_sequences_);
     assert(amt > 0 && using_count_[slot] + amt <= max_blocks_per_seq_);
 
     int* block_table_entry = block_table_.data() + slot * max_blocks_per_seq_ + using_count_[slot];
-    AllocResult res = free_blocks_.multipop(amt, block_table_entry);
+    AllocResult res = free_blocks_.multipop(amt, block_table_entry, slot_type);
     if(res == AllocResult::Success) {
         using_count_[slot] += amt;
     }

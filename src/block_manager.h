@@ -1,9 +1,16 @@
 #pragma once
 #include <vector>
 
+constexpr int EMERGENCY_RESERVE_PCTG = 2;
+
 enum class AllocResult : int {
   Success,
   InsufficientBlocks,
+};
+
+enum class SlotType : int {
+  Prefill,
+  Decode,
 };
 
 class FreeStack {
@@ -13,7 +20,7 @@ class FreeStack {
   
   public:
   FreeStack(int sz); // sz is the total number of blocks carved out of the kv cache
-  [[nodiscard]] AllocResult multipop(int amt, int* dest);
+  [[nodiscard]] AllocResult multipop(int amt, int* dest, SlotType slot_type);
   void multipush(int amt, int* src);
 };
 
@@ -27,8 +34,8 @@ class BlockManager {
   std::vector<int> block_table_;
 
   public:
-  BlockManager(int max_sequences, int max_blocks_per_seq, int* gpu_block_table);
-  [[nodiscard]] AllocResult allocate(int slot, int amt);
+  BlockManager(int max_sequences, int max_blocks_per_seq, int total_blocks, int* gpu_block_table);
+  [[nodiscard]] AllocResult allocate(int slot, int amt, SlotType slot_type);
   void deallocate(int slot);
 
   // slot = -1 means copy whole block table 

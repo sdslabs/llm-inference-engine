@@ -58,6 +58,8 @@ void forwardPrefill(const std::vector<int>& prompt, int prompt_len, int slot,
                     Weights& weights, cublasHandle_t cublas_handle, Buffers& buf) {
   int* gpu_block_table = buf.gpu_block_table;
   int* gpu_input_tokens = buf.gpu_input_tokens;
+  int* gpu_positions = buf.gpu_positions;
+  int* gpu_slots = buf.gpu_slots;
   bf16* kv_cache = buf.kv_cache;
   bf16* hidden_state = buf.hidden_state;
   bf16* rms_norms = buf.rms_norms;
@@ -69,8 +71,6 @@ void forwardPrefill(const std::vector<int>& prompt, int prompt_len, int slot,
   bf16* gate = buf.gate;
   bf16* up = buf.up;
   bf16* down = buf.down;
-  int* gpu_positions = buf.prefill_gpu_positions;
-  int* gpu_slots = buf.prefill_gpu_slots;
 
   static std::vector<int> token_slots(MAX_PROMPT_LEN);
   std::fill(token_slots.begin(), token_slots.begin() + prompt_len, slot);
@@ -96,7 +96,7 @@ void forwardPrefill(const std::vector<int>& prompt, int prompt_len, int slot,
     rope(q_proj, prompt_len, E_DIM );
     rope(k_proj, prompt_len, KV_DIM);
 
-    kvCacheScatter(kv_cache, gpu_block_table, k_proj, v_proj, layer, gpu_slots, gpu_positions, prompt_len);
+    kvCacheScatter(kv_cache, gpu_block_table, k_proj, v_proj, layer, gpu_slots, gpu_positions, prompt_len, TOTAL_BLOCKS);
 
     flashAttentionPrefillWmma(q_proj, k_proj, v_proj, attn_out, prompt_len);
 
@@ -122,10 +122,6 @@ void forwardPrefill(const std::vector<int>& prompt, int prompt_len, int slot,
 void prefill(std::vector<int>& prompt, int prompt_len, int slot, const Config& cfg,
              Weights& weights, cublasHandle_t cublas_handle, Buffers& buf,
              std::vector<SlotState>& slots) {
-  if(prompt_len > MAX_PROMPT_LEN) {
-    std::cerr << "Prompt of " << prompt_len << " tokens exceeds MAX_PROMPT_LEN\n";
-    return;
-  }
 
   forwardPrefill(prompt, prompt_len, slot, weights, cublas_handle, buf);
 
@@ -185,9 +181,9 @@ void decode(std::vector<SlotState>& slots, const Config& cfg,
     ropeDecode(q_proj, gpu_positions, B, E_DIM);
     ropeDecode(k_proj, gpu_positions, B, KV_DIM);
 
-    kvCacheScatter(kv_cache, gpu_block_table, k_proj, v_proj, layer, gpu_slots, gpu_positions, B);
+    kvCacheScatter(kv_cache, gpu_block_table, k_proj, v_proj, layer, gpu_slots, gpu_positions, B, TOTAL_BLOCKS);
 
-    pagedGQA(kv_cache, gpu_block_table, q_proj, attn_out, layer, gpu_slots, gpu_positions, B);
+    pagedGQA(kv_cache, gpu_block_table, q_proj, attn_out, layer, gpu_slots, gpu_positions, B, TOTAL_BLOCKS);
 
     linear(cublas_handle, attn_out, weights.w_o[layer], o_proj, B, E_DIM, E_DIM);
     residualAdd(o_proj, hidden_state, B);
