@@ -9,8 +9,8 @@
 using json = nlohmann::json;
 
 int scoreSequence(const std::vector<int>& tokens, const std::string& id,
-                  Weights& weights, cublasHandle_t cublas_handle, Buffers& buf,
-                  std::ostream& out) {
+                  Weights& weights, QuantizedWeights& quantized_weights,
+                  cublasHandle_t cublas_handle, Buffers& buf, std::ostream& out) {
   int num_tokens = (int)tokens.size();
   int num_targets = num_tokens - 1;
 
@@ -26,14 +26,22 @@ int scoreSequence(const std::vector<int>& tokens, const std::string& id,
 
   auto start = std::chrono::steady_clock::now();
 
-  forwardPrefill(tokens, num_tokens, 0, weights, cublas_handle, buf);
+  forwardPrefill(tokens, num_tokens, 0, weights, quantized_weights,
+                 cublas_handle, buf, /*write_kv_cache=*/false);
+
+  bf16* embed;
+  if(quantized_weights.embed_tokens) {
+    embed = quantized_weights.embed_tokens;
+  } else {
+    embed = weights.embed_tokens;
+  }
 
   const float alpha = 1.0f, beta = 0.0f;
   cublasGemmEx(cublas_handle, CUBLAS_OP_T, CUBLAS_OP_N,
                VOCAB_SIZE, num_targets, E_DIM,
-               &alpha, weights.embed_tokens, CUDA_R_16BF, E_DIM,
-                       buf.rms_norms,        CUDA_R_16BF, E_DIM,
-               &beta,  buf.logits,           CUDA_R_16BF, VOCAB_SIZE,
+               &alpha, embed,         CUDA_R_16BF, E_DIM,
+                       buf.rms_norms, CUDA_R_16BF, E_DIM,
+               &beta,  buf.logits,    CUDA_R_16BF, VOCAB_SIZE,
                CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
 
   cudaMemcpy(buf.gpu_targets, tokens.data() + 1, num_targets*sizeof(int),

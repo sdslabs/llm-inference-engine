@@ -1,4 +1,5 @@
 #include "config.h"
+#include "runtime.h"
 #include <fstream>
 #include <iostream>
 #include <algorithm>
@@ -20,6 +21,8 @@ static void usage(const char* prog) {
     << "  --greedy                 argmax sampling, same as --top-k 1\n"
     << "  --seed <n>               seed the sampler, default nondeterministic\n"
     << "  --score                  emit per token logprobs instead of generating\n"
+    << "  --quantized              load a per-row INT8 checkpoint\n"
+    << "  --quantize_save          quantize weights to INT8 and save as safetensor\n"
     << "  --output <file.jsonl>    default stdout\n";
 }
 
@@ -72,6 +75,7 @@ static int loadPrompts(const fs::path& path, Config& cfg) {
 ParseResult parseArgs(int argc, char* argv[], Config& cfg) {
   std::vector<std::string> positional;
   bool missing_value = false;
+  bool quantize_save = false;
 
   for(int i=1; i<argc; i++) {
     std::string arg = argv[i];
@@ -89,6 +93,10 @@ ParseResult parseArgs(int argc, char* argv[], Config& cfg) {
       if(arg == "--help" || arg == "-h") {
         usage(argv[0]);
         return ParseResult::Exit;
+      } else if(arg == "--quantized") {
+        cfg.quantized_weights = true;
+      } else if(arg == "--quantize_save") {
+        quantize_save = true;
       } else if(arg == "--max-new-tokens") {
         std::string v = value("--max-new-tokens");
         if(!v.empty()) cfg.max_new_tokens = std::stoi(v);
@@ -130,6 +138,18 @@ ParseResult parseArgs(int argc, char* argv[], Config& cfg) {
     if(missing_value) return ParseResult::Error;
   }
 
+  if(quantize_save) {
+    if(positional.empty()) {
+      std::cerr << "--quantize_save requires a model path\n";
+      return ParseResult::Error;
+    }
+    if(quantWeights(fs::path(positional[0]))) {
+      return ParseResult::Error;
+    }
+    std::cout << "Quantization complete.\n";
+    return ParseResult::Exit;
+  }
+
   if(positional.size() < 2 || positional.size() > 3) {
     std::cerr << "Error: Invalid number of positional arguments.\n";
     usage(argv[0]);
@@ -138,7 +158,7 @@ ParseResult parseArgs(int argc, char* argv[], Config& cfg) {
 
   cfg.model_path = positional[0];
   cfg.tokenizer_path = positional[1];
-  
+
   // Loading prompts from txt file only if prompts.txt is provided
   if(positional.size() == 3) {
     cfg.prompts_path = positional[2];
