@@ -14,7 +14,11 @@ FreeStack::FreeStack(int sz) : free_stack_(sz), top_(free_stack_.end() - 1) {
     
     bool cond;
     if(slot_type == SlotType::Decode) cond = top_ - free_stack_.begin() >= amt - 1;
-    else if(slot_type == SlotType::Prefill) cond = top_ - free_stack_.begin() - (free_stack_.size() * EMERGENCY_RESERVE_PCTG) / 100 >= amt - 1;
+    else if(slot_type == SlotType::Prefill) {
+        long free_top = top_ - free_stack_.begin();
+        long reserve  = (long)(free_stack_.size() * EMERGENCY_RESERVE_PCTG) / 100;
+        cond = free_top - reserve >= amt - 1;
+    }
     
     if(cond) {
         std::copy(top_ - amt + 1, top_ + 1, dest);
