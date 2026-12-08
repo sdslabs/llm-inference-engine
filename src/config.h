@@ -14,6 +14,8 @@ struct Config {
 
   int max_new_tokens = MAX_NEW_TOKENS_GENERATED;
   int top_k = DEFAULT_TOP_K;
+  int expected_seq_len = MAX_SEQ_LEN / 2; // expected average sequence length per request; default value set to half of max seq len by assuming a uniform distribution of seq lengths
+  int vram_percentage = 85;
   float temperature = TEMPERATURE;
   bool greedy = false;
 

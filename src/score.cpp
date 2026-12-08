@@ -26,7 +26,8 @@ int scoreSequence(const std::vector<int>& tokens, const std::string& id,
 
   auto start = std::chrono::steady_clock::now();
 
-  forwardPrefill(tokens, num_tokens, 0, weights, quantized_weights, cublas_handle, buf);
+  forwardPrefill(tokens, num_tokens, 0, weights, quantized_weights,
+                 cublas_handle, buf, /*write_kv_cache=*/false);
 
   bf16* embed;
   if(quantized_weights.embed_tokens) {

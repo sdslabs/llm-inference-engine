@@ -4,7 +4,7 @@
 
 using json = nlohmann::json;
 
-Recorder::Recorder(std::ostream& out) : out(out), start(std::chrono::steady_clock::now()) {}
+Recorder::Recorder(std::ostream& out) : out(out), start(std::chrono::steady_clock::now()), timing(MAX_SEQUENCES) {}
 
 double Recorder::nowMs() const {
   return std::chrono::duration<double, std::milli>(

@@ -2,6 +2,7 @@
 #include "runtime.h"
 #include <fstream>
 #include <iostream>
+#include <algorithm>
 
 namespace fs = std::filesystem;
 
@@ -14,6 +15,9 @@ static void usage(const char* prog) {
     << "  --max-new-tokens <n>     default " << MAX_NEW_TOKENS_GENERATED << "\n"
     << "  --top-k <n>              default " << DEFAULT_TOP_K << ", max " << MAX_TOP_K << "\n"
     << "  --temperature <f>        default " << TEMPERATURE << "\n"
+    << "  --exp-seq-len <n>        default " << MAX_SEQ_LEN / 2 << "\n"
+    << "  --vram-percentage <n>    percentage of memory allocated to kv-cache from the vram\n"
+    << "                           left after loading model weights and static buffers in memory\n" 
     << "  --greedy                 argmax sampling, same as --top-k 1\n"
     << "  --seed <n>               seed the sampler, default nondeterministic\n"
     << "  --score                  emit per token logprobs instead of generating\n"
@@ -107,6 +111,12 @@ ParseResult parseArgs(int argc, char* argv[], Config& cfg) {
         if(!v.empty()) { cfg.seed = std::stoull(v); cfg.seeded = true; }
       } else if(arg == "--output") {
         cfg.output_path = value("--output");
+      } else if(arg == "--exp-seq-len") {
+        std::string v = value("--exp-seq-len");
+        if(!v.empty()) { cfg.expected_seq_len = std::min(std::stoi(v), MAX_SEQ_LEN); }
+      } else if(arg == "--vram-percentage") {
+        std::string v = value("--vram-percentage");
+        if(!v.empty()) { cfg.vram_percentage = std::stoi(v); }
       } else if(arg == "--greedy") {
         cfg.greedy = true;
       } else if(arg == "--score") {
@@ -175,6 +185,16 @@ ParseResult parseArgs(int argc, char* argv[], Config& cfg) {
     std::cerr << "--temperature must be positive\n";
     return ParseResult::Error;
   }
+
+  if(cfg.expected_seq_len < 1) {
+    std::cerr << "--exp-seq-len must be atleast 1.\n";
+    return ParseResult::Error;
+  }
+
+  if(cfg.vram_percentage <= 0 || cfg.vram_percentage > 100) {
+    std::cerr << "--vram-percentage has to lie in the range from 1 to 100.\n";
+    return ParseResult::Error;
+  } 
 
   return ParseResult::Ok;
 }

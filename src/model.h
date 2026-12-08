@@ -21,6 +21,12 @@ struct SlotState {
   std::chrono::steady_clock::time_point arrival_time;
 };
 
+struct DecodeBatch {
+  std::vector<int> active; // active[b] is the slot that row b belongs to
+  std::vector<int> batch_tokens;
+  std::vector<int> batch_positions;
+};
+
 bool isStopToken(int token);
 void setStopTokens(const std::vector<int>& ids);
 
@@ -29,7 +35,8 @@ const char* finishReason(const SlotState& s, int max_new_tokens);
 
 void forwardPrefill(const std::vector<int>& prompt, int prompt_len, int slot,
                     Weights& weights, QuantizedWeights& quantized_weights,
-                    cublasHandle_t cublas_handle, Buffers& buf);
+                    cublasHandle_t cublas_handle, Buffers& buf,
+                    bool write_kv_cache = true);
 
 void prefill(std::vector<int>& prompt, int prompt_len, int slot, const Config& cfg,
              Weights& weights, QuantizedWeights& quantized_weights,
@@ -37,4 +44,4 @@ void prefill(std::vector<int>& prompt, int prompt_len, int slot, const Config& c
 
 void decode(std::vector<SlotState>& slots, const Config& cfg,
             Weights& weights, QuantizedWeights& quantized_weights,
-            cublasHandle_t cublas_handle, Buffers& buf);
+            cublasHandle_t cublas_handle, Buffers& buf, DecodeBatch& decode_batch);
