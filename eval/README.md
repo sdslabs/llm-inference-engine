@@ -147,12 +147,15 @@ total throughput rises.
 
 | batch | prompt | TTFT p50 | TTFT p99 | ITL p50 | tok/s | MBU |
 |---|---|---|---|---|---|---|
-| 1 | 128 | 103.8 ms | 114.5 ms | 14.52 ms | 62.0 | 88.8% |
-| 1 | 512 | 153.0 ms | 153.5 ms | 14.74 ms | 58.8 | 88.0% |
-| 2 | 128 | 112.5 ms | 124.6 ms | 15.14 ms | 117.4 | 85.4% |
-| 2 | 512 | 187.0 ms | 224.7 ms | 15.46 ms | 105.9 | 84.4% |
-| 4 | 128 | 134.5 ms | 170.7 ms | 16.26 ms | 213.3 | 79.8% |
-| 4 | 512 | 254.9 ms | 358.6 ms | 16.36 ms | 182.1 | 80.9% |
+| 1 | 32 | 197.4 ms | 204.9 ms | 14.15 ms | 58.1 | 91.1% |
+| 1 | 128 | 174.3 ms | 179.0 ms | 14.38 ms | 58.7 | 89.7% |
+| 1 | 512 | 207.4 ms | 214.4 ms | 15.32 ms | 53.9 | 84.6% |
+| 2 | 32 | 203.6 ms | 220.9 ms | 14.47 ms | 113.0 | 89.1% |
+| 2 | 128 | 192.3 ms | 206.0 ms | 14.82 ms | 110.9 | 87.2% |
+| 2 | 512 | 246.6 ms | 281.5 ms | 16.17 ms | 96.9 | 80.7% |
+| 4 | 32 | 231.8 ms | 260.5 ms | 14.56 ms | 217.5 | 88.7% |
+| 4 | 128 | 205.6 ms | 237.9 ms | 14.91 ms | 214.2 | 87.1% |
+| 4 | 512 | 306.8 ms | 409.9 ms | 16.33 ms | 176.2 | 81.1% |
 
 MBU falls as batch grows because the 2.47 GB weight read is amortised across
 more sequences while KV traffic scales with the batch, so the weight-dominated
@@ -160,7 +163,7 @@ batch-1 step sits closest to the roofline.
 
 TTFT grows with batch size because prefill is still one request at a time: the
 last slot admitted waits behind every earlier prefill. That is the largest
-remaining structural cost, and the reason batch-4 p99 TTFT is ~2.6x p50.
+remaining structural cost, and the reason batch-4 p99 TTFT is ~1.3x p50.
 
 ## Limits
 

@@ -4,8 +4,8 @@ An LLM inference engine for the Llama 3.2 architecture, written from scratch in
 C++/CUDA. cuBLAS does the GEMMs; everything else is hand-written kernels. No
 Python in the serving path.
 
-Reference hardware: RTX 4050 Laptop (6 GB, 192 GB/s). 213 tok/s at batch 4,
-88% memory bandwidth utilisation at batch 1, and within 0.05% perplexity of the
+Reference hardware: RTX 4050 Laptop (6 GB, 192 GB/s). 214 tok/s at batch 4,
+90% memory bandwidth utilisation at batch 1, and within 0.05% perplexity of the
 fp32 HuggingFace reference. Full numbers in [eval/README.md](eval/README.md).
 
 ## Build and run
