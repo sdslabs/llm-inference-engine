@@ -425,6 +425,155 @@ void flashAttentionPrefillWmma(const bf16* q, const bf16* k, const bf16* v,
   }
 }
 
+__global__ void pagedFlashAttentionPrefillWmmaKernel(roPtr<bf16> kv_cache, roPtr<int> block_table, roPtr<bf16> q,
+                                                     bf16* __restrict__ out, int layer, int slot, int start_pos,
+                                                     int chunk_len, int total_blocks, float scale) {
+  using namespace nvcuda;
+
+  __shared__ bf16  Qs[FA_BR][HEAD_DIM];
+  __shared__ bf16  Ks[FA_BC][HEAD_DIM];
+  __shared__ bf16  Vs[FA_BC][HEAD_DIM];
+  __shared__ float Ss[FA_BR][FA_BC];
+  __shared__ bf16  Ps[FA_BR][FA_BC];
+  __shared__ float Os[FA_BR][HEAD_DIM];
+  __shared__ float ms[FA_BR];
+  __shared__ float ds[FA_BR];
+  __shared__ float as[FA_BR];
+
+  const int q0     = blockIdx.x*FA_BR;
+  const int q_head = blockIdx.y;
+  const int k_head = q_head / GQA_Q_TO_K_RATIO;
+
+  const int tx  = threadIdx.x;
+  const int ty  = threadIdx.y;
+  const int tid = ty*32 + tx;
+
+  const bf16* q_base = q + (size_t)q0*E_DIM + q_head*HEAD_DIM;
+
+  for(int e=tid; e<FA_BR*HEAD_DIM; e+=FA_THREADS) {
+    int i = e/HEAD_DIM, c = e%HEAD_DIM;
+    Qs[i][c] = (q0+i < chunk_len) ? q_base[(size_t)i*E_DIM + c] : (bf16)0.0f;
+    Os[i][c] = 0.0f;
+  }
+  if(tid < FA_BR) {
+    ms[tid] = -INF;
+    ds[tid] = 0.0f;
+  }
+  __syncthreads();
+
+  const int chunk_end = start_pos + chunk_len;
+  const int kv_end = (start_pos + q0 + FA_BR < chunk_end) ? (start_pos + q0 + FA_BR) : chunk_end;
+
+  for(int kv0=0; kv0<kv_end; kv0+=FA_BC) {
+    for(int e=tid; e<FA_BC*HEAD_DIM; e+=FA_THREADS) {
+      int j = e/HEAD_DIM, c = e%HEAD_DIM;
+      int k_pos = kv0 + j;
+      if (k_pos < kv_end) {
+        int logical_block = k_pos / BLOCK_TOKEN_COUNT;
+        int token_in_block = k_pos % BLOCK_TOKEN_COUNT;
+        int physical_block = block_table[(size_t)slot * MAX_BLOCKS_PER_SEQ + logical_block];
+        const bf16* block_base = kv_cache + ((size_t)layer * total_blocks + physical_block) * 2 * KV_SLAB_ELEMS;
+        size_t in_slab_offset = ((size_t)k_head * BLOCK_TOKEN_COUNT + token_in_block) * HEAD_DIM + c;
+        Ks[j][c] = block_base[in_slab_offset];
+        Vs[j][c] = block_base[KV_SLAB_ELEMS + in_slab_offset];
+      } else {
+        Ks[j][c] = (bf16)0.0f;
+        Vs[j][c] = (bf16)0.0f;
+      }
+    }
+    __syncthreads();
+
+    if(ty < (FA_BR/16)*(FA_BC/16)) {
+      int i_tile = ty / (FA_BC/16);
+      int j_tile = ty % (FA_BC/16);
+
+      wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc;
+      wmma::fill_fragment(acc, 0.0f);
+
+      for(int kt=0; kt<HEAD_DIM/16; kt++) {
+        wmma::fragment<wmma::matrix_a, 16, 16, 16, bf16, wmma::row_major> a;
+        wmma::fragment<wmma::matrix_b, 16, 16, 16, bf16, wmma::col_major> b;
+        wmma::load_matrix_sync(a, &Qs[i_tile*16][kt*16], HEAD_DIM);
+        wmma::load_matrix_sync(b, &Ks[j_tile*16][kt*16], HEAD_DIM);
+        wmma::mma_sync(acc, a, b, acc);
+      }
+      wmma::store_matrix_sync(&Ss[i_tile*16][j_tile*16], acc, FA_BC, wmma::mem_row_major);
+    }
+    __syncthreads();
+
+    for(int i=ty; i<FA_BR; i+=FA_THREADS/32) {
+      int q_pos = start_pos + q0 + i, k_pos = kv0 + tx;
+      float s = (q0 + i < chunk_len && k_pos <= q_pos) ? Ss[i][tx] * scale : -INF;
+
+      float tile_max = s;
+      for(int off=16; off>0; off>>=1) tile_max = fmaxf(tile_max, __shfl_xor_sync(0xffffffff, tile_max, off));
+
+      float m_old = ms[i];
+      float m_new = fmaxf(m_old, tile_max);
+      float p = (m_new == -INF) ? 0.0f : expf(s - m_new);
+      Ps[i][tx] = (bf16)p;
+
+      float tile_sum = p;
+      for(int off=16; off>0; off>>=1) tile_sum += __shfl_xor_sync(0xffffffff, tile_sum, off);
+
+      if(tx == 0) {
+        float alpha = (m_new == -INF) ? 1.0f : expf(m_old - m_new);
+        as[i] = alpha;
+        ds[i] = ds[i]*alpha + tile_sum;
+        ms[i] = m_new;
+      }
+    }
+    __syncthreads();
+
+    for(int e=tid; e<FA_BR*HEAD_DIM; e+=FA_THREADS) {
+      int i = e/HEAD_DIM, c = e%HEAD_DIM;
+      Os[i][c] *= as[i];
+    }
+    __syncthreads();
+
+    {
+      int i_tile = ty / (HEAD_DIM/16);
+      int c_tile = ty % (HEAD_DIM/16);
+
+      wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc;
+      wmma::load_matrix_sync(acc, &Os[i_tile*16][c_tile*16], HEAD_DIM, wmma::mem_row_major);
+
+      for(int jt=0; jt<FA_BC/16; jt++) {
+        wmma::fragment<wmma::matrix_a, 16, 16, 16, bf16, wmma::row_major> a;
+        wmma::fragment<wmma::matrix_b, 16, 16, 16, bf16, wmma::row_major> b;
+        wmma::load_matrix_sync(a, &Ps[i_tile*16][jt*16], FA_BC);
+        wmma::load_matrix_sync(b, &Vs[jt*16][c_tile*16], HEAD_DIM);
+        wmma::mma_sync(acc, a, b, acc);
+      }
+      wmma::store_matrix_sync(&Os[i_tile*16][c_tile*16], acc, HEAD_DIM, wmma::mem_row_major);
+    }
+    __syncthreads();
+  }
+
+  bf16* o_base = out + (size_t)q0*E_DIM + q_head*HEAD_DIM;
+  for(int e=tid; e<FA_BR*HEAD_DIM; e+=FA_THREADS) {
+    int i = e/HEAD_DIM, c = e%HEAD_DIM;
+    if(q0+i >= chunk_len) continue;
+    o_base[(size_t)i*E_DIM + c] = (bf16)(Os[i][c] / ds[i]);
+  }
+}
+
+void pagedFlashAttentionPrefillWmma(roPtr<bf16> kv_cache, roPtr<int> block_table, roPtr<bf16> q,
+                                    bf16* out, int layer, int slot, int start_pos,
+                                    int chunk_len, int total_blocks) {
+  if(chunk_len < 1) return;
+
+  dim3 grid((chunk_len + FA_BR - 1)/FA_BR, NUM_Q_HEADS);
+  dim3 block(32, FA_THREADS/32);
+  pagedFlashAttentionPrefillWmmaKernel<<<grid, block>>>(kv_cache, block_table, q, out, layer, slot, start_pos, chunk_len,
+                                                        total_blocks, 1.0f / SQRT_HEAD_DIM);
+
+  cudaError error = cudaGetLastError();
+  if(error != cudaError::cudaSuccess) {
+    std::cerr << "CUDA last error in pagedflashAttentionPrefillWmma: " << cudaGetErrorString(error) << std::endl;
+  }
+}
+
 void init_rope_frequencies(
   int head_dim, int max_seq_len, float rope_theta, // usually 10000
   float factor, float low_freq_factor,
@@ -534,11 +683,11 @@ __global__ void kvCacheScatterKernel(bf16* kv_cache, roPtr<int> block_table, roP
   // thus kv_dim bf16s are divided into (kv_dim * 2 / 16) 16-byte groups which equals the thread count in a block
 
   int batch_token_idx  = blockIdx.x;
-  const int byte_group = threadIdx.x; 
+  const int byte_group = threadIdx.x;
 
   constexpr int VECS_PER_HEAD = HEAD_DIM / 8;               // no. of threads per kv head
   const int head_idx          = byte_group / VECS_PER_HEAD; // index of the kv head from which the thread will copy
-  const int dim_offset        = (byte_group % VECS_PER_HEAD) * 8; 
+  const int dim_offset        = (byte_group % VECS_PER_HEAD) * 8;
 
   const int slot           = slots[batch_token_idx];
   const int position       = positions[batch_token_idx];
@@ -582,7 +731,7 @@ __global__ void pagedGQAKernel(roPtr<bf16> kv_cache, roPtr<int> block_table, roP
   const bf16* q_group_ptr = q_proj + batch_idx * E_DIM + group * GQA_Q_TO_K_RATIO * HEAD_DIM;
   const int q_head = threadIdx.y;
   const int lane = threadIdx.x;
-  
+
   float m = -INF;
   float d = 0.0f;
   float scale = 1.0f / SQRT_HEAD_DIM;
@@ -597,7 +746,7 @@ __global__ void pagedGQAKernel(roPtr<bf16> kv_cache, roPtr<int> block_table, roP
   for(int i = 0; i < seq_len; i++) {
     const int block_idx = block_table[(size_t)slot * MAX_BLOCKS_PER_SEQ + i / BLOCK_TOKEN_COUNT];
     const bf16* physical_block_base = kv_cache + ((size_t)layer * total_blocks + block_idx) * 2 * KV_SLAB_ELEMS;
-    
+
     float dot = 0.0f;
     const bf16* k_ptr = physical_block_base + (group * BLOCK_TOKEN_COUNT + i % BLOCK_TOKEN_COUNT) * HEAD_DIM + lane;
 

@@ -534,7 +534,7 @@ static size_t getFreeVramBytes() {
 }
 
 int Buffers::allocate(bool score_mode, int kv_vram_pct, int expected_seq_len, bool quantized_weights) {
-  size_t free_bytes = getFreeVramBytes(); 
+  size_t free_bytes = getFreeVramBytes();
   size_t kv_bytes = (free_bytes / 100) * kv_vram_pct;
   size_t bytes_per_block = (size_t)N_LAYERS * 2 * KV_SLAB_ELEMS * sizeof(bf16);
   TOTAL_BLOCKS = kv_bytes / bytes_per_block;
