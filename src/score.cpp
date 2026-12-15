@@ -1,7 +1,7 @@
 #include "score.h"
 #include "kernels.cuh"
 #include "model.h"
-#include <nlohmann/json.hpp>
+#include <nlohmann/json.hpp> 
 #include <cuda_runtime.h>
 #include <chrono>
 #include <iostream>
@@ -26,7 +26,7 @@ int scoreSequence(const std::vector<int>& tokens, const std::string& id,
 
   auto start = std::chrono::steady_clock::now();
 
-  forwardPrefill(tokens, num_tokens, 0, weights, quantized_weights,
+  forwardPrefill(tokens, 0, num_tokens, 0, weights, quantized_weights,
                  cublas_handle, buf, /*write_kv_cache=*/false);
 
   bf16* embed;

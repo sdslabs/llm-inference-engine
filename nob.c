@@ -12,6 +12,7 @@ static const char* REQUIRED_KEYS[] = {
     "DEFAULT_TOP_K",
     "DEFAULT_TEMPERATURE",
     "DEFAULT_MAX_NEW_TOKENS",
+    "DEFAULT_PREFILL_CHUNK_SIZE",
 };
 
 int check_required_env(void) {
@@ -47,12 +48,12 @@ int load_dotenv(void) {
 
         Nob_String_View key = nob_sv_trim(nob_sv_chop_by_delim(&line, '='));
         Nob_String_View val = nob_sv_trim(line);
-        
+
         if(key.count > 0) {
             // nob_temp_sprintf uses the arena allocator to yield null-terminated strings
             const char* key_cstr = nob_temp_sprintf(SV_Fmt, SV_Arg(key));
             const char* val_cstr = nob_temp_sprintf(SV_Fmt, SV_Arg(val));
-            
+
             // setenv with overwrite=0 so existing env vars still take priority
             setenv(key_cstr, val_cstr, 0);
         }
@@ -81,6 +82,7 @@ void append_limits(Nob_Cmd* cmd) {
     nob_cmd_append(cmd, nob_temp_sprintf("-DENGINE_DEFAULT_TOP_K=%s", getenv("DEFAULT_TOP_K")));
     nob_cmd_append(cmd, nob_temp_sprintf("-DENGINE_DEFAULT_TEMPERATURE=%sf", getenv("DEFAULT_TEMPERATURE")));
     nob_cmd_append(cmd, nob_temp_sprintf("-DENGINE_DEFAULT_MAX_NEW_TOKENS=%s", getenv("DEFAULT_MAX_NEW_TOKENS")));
+    nob_cmd_append(cmd, nob_temp_sprintf("-DENGINE_DEFAULT_PREFILL_CHUNK_SIZE=%s", getenv("DEFAULT_PREFILL_CHUNK_SIZE")));
 }
 
 int main(int argc, char** argv) {
