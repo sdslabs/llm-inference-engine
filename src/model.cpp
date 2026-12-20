@@ -155,48 +155,23 @@ void forwardPrefill(const std::vector<int>& prompt, int start_pos, int chunk_len
   rmsNorm(hidden_state, rms_norms, norm, chunk_len);
 }
 
-void prefill(const std::vector<int>& prompt, int slot, const Config& cfg,
-             Weights& weights, QuantizedWeights& quantized_weights,
-             cublasHandle_t cublas_handle, Buffers& buf, std::vector<SlotState>& slots) {
-  SlotState& s = slots[slot];
-  int start_pos = s.prefill_offset;
-  int chunk_len = std::min(cfg.prefill_chunk_size, s.prompt_len - start_pos);
-
-  forwardPrefill(prompt, start_pos, chunk_len, slot, weights, quantized_weights, cublas_handle, buf, true);
-  s.prefill_offset += chunk_len;
-  s.seq_len = s.prefill_offset;
-
-  if(s.prefill_offset < s.prompt_len) return;
-
-  bf16* last = buf.rms_norms + (chunk_len-1)*E_DIM;
-  bf16* embed;
-  if(quantized_weights.embed_tokens) {
-    embed = quantized_weights.embed_tokens;
-  } else {
-    embed = weights.embed_tokens;
+void forwardStep(const UnifiedBatch& batch, std::vector<SlotState>& slots,
+                 const Config& cfg, Weights& weights,
+                 QuantizedWeights& quantized_weights,
+                 cublasHandle_t cublas_handle, Buffers& buf) {
+  const int T = (int) batch.token_ids.size();
+  if(T == 0) return;
+  if(T > MAX_PROMPT_LEN) {
+    throw std::runtime_error("Unified batch exceeds activation buffer capacity (MAX_PROMPT_LEN)");
   }
-  linear(cublas_handle, last, embed, buf.logits, 1, E_DIM, VOCAB_SIZE);
 
-  std::vector<int> sampled;
-  sampleTokens(buf.logits, buf.gpu_sampled_tokens, buf.gpu_rand, 1, cfg.top_k, cfg.temperature, sampled);
+  const int num_decode = (int)batch.decode_slots.size();
 
-  s.active = true;
-  s.is_prefilling = false;
-  s.prompt_tokens.clear();
-  s.stopped = isStopToken(sampled[0]);
-  s.last_token = sampled[0];
-  s.generated.clear();
-  if(!s.stopped) s.generated.push_back(sampled[0]);
-}
-
-void decode(std::vector<SlotState>& slots, const Config& cfg,
-            Weights& weights, QuantizedWeights& quantized_weights,
-            cublasHandle_t cublas_handle, Buffers& buf, DecodeBatch& decode_batch) {
-  bf16* kv_cache = buf.kv_cache;
   int* gpu_block_table = buf.gpu_block_table;
   int* gpu_input_tokens = buf.gpu_input_tokens;
   int* gpu_positions = buf.gpu_positions;
   int* gpu_slots = buf.gpu_slots;
+  bf16* kv_cache = buf.kv_cache;
   bf16* hidden_state = buf.hidden_state;
   bf16* rms_norms = buf.rms_norms;
   bf16* q_proj = buf.q_proj;
@@ -209,16 +184,10 @@ void decode(std::vector<SlotState>& slots, const Config& cfg,
   bf16* down = buf.down;
   bf16* logits = buf.logits;
 
-  std::vector<int> active = decode_batch.active; // active[b] is the slot that row b belongs to
-  std::vector<int> batch_tokens = decode_batch.batch_tokens;
-  std::vector<int> batch_positions = decode_batch.batch_positions;
+  cudaMemcpy(gpu_input_tokens, batch.token_ids.data(), T * sizeof(int), cudaMemcpyHostToDevice);
+  cudaMemcpy(gpu_positions, batch.positions.data(), T * sizeof(int), cudaMemcpyHostToDevice);
+  cudaMemcpy(gpu_slots, batch.slots.data(), T * sizeof(int), cudaMemcpyHostToDevice);
 
-  int B = active.size();
-  if(B == 0) return;
-
-  cudaMemcpy(gpu_input_tokens, batch_tokens.data(), B*sizeof(int), cudaMemcpyHostToDevice);
-  cudaMemcpy(gpu_positions, batch_positions.data(), B*sizeof(int), cudaMemcpyHostToDevice);
-  cudaMemcpy(gpu_slots, active.data(), B*sizeof(int), cudaMemcpyHostToDevice);
   bf16* embed;
   bf16** input_layernorm;
   bf16** post_attn_layernorms;
@@ -234,45 +203,85 @@ void decode(std::vector<SlotState>& slots, const Config& cfg,
     post_attn_layernorms = weights.post_attn_layernorms;
     norm = weights.norm;
   }
-  embeddingGather(gpu_input_tokens, hidden_state, embed, B);
 
-  for(int layer=0; layer<N_LAYERS; layer++) {
-    rmsNorm(hidden_state, rms_norms, input_layernorm[layer], B);
+  embeddingGather(gpu_input_tokens, hidden_state, embed, T);
 
-    project(cublas_handle, rms_norms, weights.w_q[layer], quantized_weights.w_q[layer], quantized_weights.w_q_scales[layer], q_proj, B, E_DIM, E_DIM, buf);
-    project(cublas_handle, rms_norms, weights.w_k[layer], quantized_weights.w_k[layer], quantized_weights.w_k_scales[layer], k_proj, B, E_DIM, KV_DIM, buf);
-    project(cublas_handle, rms_norms, weights.w_v[layer], quantized_weights.w_v[layer], quantized_weights.w_v_scales[layer], v_proj, B, E_DIM, KV_DIM, buf);
+  for(int layer = 0; layer < N_LAYERS; layer++) {
+    rmsNorm(hidden_state, rms_norms, input_layernorm[layer], T);
 
-    ropeDecode(q_proj, gpu_positions, B, E_DIM);
-    ropeDecode(k_proj, gpu_positions, B, KV_DIM);
+    project(cublas_handle, rms_norms, weights.w_q[layer], quantized_weights.w_q[layer], quantized_weights.w_q_scales[layer], q_proj, T, E_DIM, E_DIM, buf);
+    project(cublas_handle, rms_norms, weights.w_k[layer], quantized_weights.w_k[layer], quantized_weights.w_k_scales[layer], k_proj, T, E_DIM, KV_DIM, buf);
+    project(cublas_handle, rms_norms, weights.w_v[layer], quantized_weights.w_v[layer], quantized_weights.w_v_scales[layer], v_proj, T, E_DIM, KV_DIM, buf);
 
-    kvCacheScatter(kv_cache, gpu_block_table, k_proj, v_proj, layer, gpu_slots, gpu_positions, B, TOTAL_BLOCKS);
+    ropeDecode(q_proj, gpu_positions, T, E_DIM);
+    ropeDecode(k_proj, gpu_positions, T, KV_DIM);
 
-    pagedGQA(kv_cache, gpu_block_table, q_proj, attn_out, layer, gpu_slots, gpu_positions, B, TOTAL_BLOCKS);
+    kvCacheScatter(kv_cache, gpu_block_table, k_proj, v_proj, layer, gpu_slots, gpu_positions, T, TOTAL_BLOCKS);
 
-    project(cublas_handle, attn_out, weights.w_o[layer], quantized_weights.w_o[layer], quantized_weights.w_o_scales[layer], o_proj, B, E_DIM, E_DIM, buf);
-    residualAdd(o_proj, hidden_state, B);
-    cudaMemcpy(hidden_state, o_proj, B*E_DIM*sizeof(bf16), cudaMemcpyDeviceToDevice);
+    if(num_decode > 0) {
+      pagedGQA(kv_cache, gpu_block_table, q_proj, attn_out, layer, gpu_slots, gpu_positions, num_decode, TOTAL_BLOCKS);
+    }
+    for(const PrefillChunk& pc: batch.prefills) {
+      pagedFlashAttentionPrefillWmma(kv_cache, gpu_block_table, q_proj + (size_t)pc.token_offset * E_DIM,
+                                     attn_out + (size_t)pc.token_offset * E_DIM, layer,
+                                     pc.slot, pc.start_pos, pc.chunk_len, TOTAL_BLOCKS);
+    }
 
-    rmsNorm(hidden_state, rms_norms, post_attn_layernorms[layer], B);
+    project(cublas_handle, attn_out, weights.w_o[layer], quantized_weights.w_o[layer], quantized_weights.w_o_scales[layer], o_proj, T, E_DIM, E_DIM, buf);
+    residualAdd(o_proj, hidden_state, T);
+    cudaMemcpy(hidden_state, o_proj, (size_t)T * E_DIM * sizeof(bf16), cudaMemcpyDeviceToDevice);
 
-    project(cublas_handle, rms_norms, weights.mlp_gate_proj[layer], quantized_weights.mlp_gate_proj[layer], quantized_weights.mlp_gate_proj_scales[layer], gate, B, E_DIM, INTERMEDIATE_DIM, buf);
-    project(cublas_handle, rms_norms, weights.mlp_up_proj[layer], quantized_weights.mlp_up_proj[layer], quantized_weights.mlp_up_proj_scales[layer], up, B, E_DIM, INTERMEDIATE_DIM, buf);
-    silu(gate, up, B);
-    project(cublas_handle, gate, weights.mlp_down_proj[layer], quantized_weights.mlp_down_proj[layer], quantized_weights.mlp_down_proj_scales[layer], down, B, INTERMEDIATE_DIM, E_DIM, buf);
+    rmsNorm(hidden_state, rms_norms, post_attn_layernorms[layer], T);
 
-    residualAdd(down, hidden_state, B);
-    cudaMemcpy(hidden_state, down, B*E_DIM*sizeof(bf16), cudaMemcpyDeviceToDevice);
+    project(cublas_handle, rms_norms, weights.mlp_gate_proj[layer], quantized_weights.mlp_gate_proj[layer], quantized_weights.mlp_gate_proj_scales[layer], gate, T, E_DIM, INTERMEDIATE_DIM, buf);
+    project(cublas_handle, rms_norms, weights.mlp_up_proj[layer], quantized_weights.mlp_up_proj[layer], quantized_weights.mlp_up_proj_scales[layer], up, T, E_DIM, INTERMEDIATE_DIM, buf);
+    silu(gate, up, T);
+    project(cublas_handle, gate, weights.mlp_down_proj[layer], quantized_weights.mlp_down_proj[layer], quantized_weights.mlp_down_proj_scales[layer], down, T, INTERMEDIATE_DIM, E_DIM, buf);
+
+    residualAdd(down, hidden_state, T);
+    cudaMemcpy(hidden_state, down, (size_t)T * E_DIM * sizeof(bf16), cudaMemcpyDeviceToDevice);
   }
 
-  rmsNorm(hidden_state, rms_norms, norm, B);
-  linear(cublas_handle, rms_norms, embed, logits, B, E_DIM, VOCAB_SIZE);
+  std::vector<int> sample_rows;
+  std::vector<int> finished_prefill_slots;
+  sample_rows.reserve(num_decode + batch.prefills.size());
+
+  for(int b = 0; b < num_decode; b++) {
+    sample_rows.push_back(b);
+  }
+
+  for(const PrefillChunk& pc: batch.prefills) {
+    SlotState& s = slots[pc.slot];
+    s.prefill_offset += pc.chunk_len;
+    s.seq_len = s.prefill_offset;
+    if(s.prefill_offset >= s.prompt_len) {
+      sample_rows.push_back(pc.token_offset + pc.chunk_len - 1);
+      finished_prefill_slots.push_back(pc.slot);
+    }
+  }
+
+  const int num_sample = (int)sample_rows.size();
+  if(num_sample == 0) return;
+  if(num_sample > MAX_SEQUENCES) {
+    throw std::runtime_error("Sampled rows exceed logits buffer capacity (MAX_SEQUENCES)");
+  }
+
+  rmsNorm(hidden_state, rms_norms, norm, T);
+
+  for(int i = 0; i < num_sample; i++) {
+      cudaMemcpy(hidden_state + (size_t)i * E_DIM,
+                 rms_norms + (size_t)sample_rows[i] * E_DIM,
+                 E_DIM * sizeof(bf16),
+                 cudaMemcpyDeviceToDevice);
+  }
+
+  linear(cublas_handle, hidden_state, embed, logits, num_sample, E_DIM, VOCAB_SIZE);
 
   std::vector<int> sampled;
-  sampleTokens(logits, buf.gpu_sampled_tokens, buf.gpu_rand, B, cfg.top_k, cfg.temperature, sampled);
+  sampleTokens(logits, buf.gpu_sampled_tokens, buf.gpu_rand, num_sample, cfg.top_k, cfg.temperature, sampled);
 
-  for(int b=0; b<B; b++) {
-    int s = active[b];
+  for(int b = 0; b < num_decode; b++) {
+    int s = batch.decode_slots[b];
     if(isStopToken(sampled[b])) {
       slots[s].stopped = true;
       continue;
@@ -280,5 +289,18 @@ void decode(std::vector<SlotState>& slots, const Config& cfg,
     slots[s].seq_len += 1;
     slots[s].last_token = sampled[b];
     slots[s].generated.push_back(sampled[b]);
+  }
+
+  for(size_t i = 0; i < finished_prefill_slots.size(); i++) {
+    int slot = finished_prefill_slots[i];
+    SlotState& s = slots[slot];
+    int tok = sampled[num_decode + i];
+    s.active = true;
+    s.is_prefilling = false;
+    s.prompt_tokens.clear();
+    s.stopped = isStopToken(tok);
+    s.last_token = tok;
+    s.generated.clear();
+    if(!s.stopped) s.generated.push_back(tok);
   }
 }

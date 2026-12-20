@@ -14,6 +14,7 @@ struct SlotState {
   bool is_prefilling = false;
 
   int prefill_offset = 0;
+  int allocated_blocks = 0;
   int max_tokens = 0;
   int prompt_len = 0;
   int seq_len = 0;
@@ -28,10 +29,19 @@ struct SlotState {
 
 };
 
-struct DecodeBatch {
-  std::vector<int> active; // active[b] is the slot that row b belongs to
-  std::vector<int> batch_tokens;
-  std::vector<int> batch_positions;
+struct PrefillChunk {
+  int slot;
+  int start_pos;
+  int chunk_len;
+  int token_offset;
+};
+
+struct UnifiedBatch {
+  std::vector<int> token_ids;
+  std::vector<int> positions;
+  std::vector<int> slots;
+  std::vector<int> decode_slots;
+  std::vector<PrefillChunk> prefills;
 };
 
 bool isStopToken(int token);
@@ -45,10 +55,7 @@ void forwardPrefill(const std::vector<int>& prompt, int start_pos, int chunk_len
                     cublasHandle_t cublas_handle, Buffers& buf,
                     bool write_kv_cache = true);
 
-void prefill(const std::vector<int>& prompt, int slot, const Config& cfg,
-             Weights& weights, QuantizedWeights& quantized_weights,
-             cublasHandle_t cublas_handle, Buffers& buf, std::vector<SlotState>& slots);
-
-void decode(std::vector<SlotState>& slots, const Config& cfg,
-            Weights& weights, QuantizedWeights& quantized_weights,
-            cublasHandle_t cublas_handle, Buffers& buf, DecodeBatch& decode_batch);
+void forwardStep(const UnifiedBatch& batch, std::vector<SlotState>& slots,
+                 const Config& cfg, Weights& weights,
+                 QuantizedWeights& quantized_weights,
+                 cublasHandle_t cublas_handle, Buffers& buf);
