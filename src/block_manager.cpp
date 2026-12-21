@@ -11,15 +11,15 @@ FreeStack::FreeStack(int sz) : free_stack_(sz), top_(free_stack_.end() - 1) {
 
 [[nodiscard]] AllocResult FreeStack::multipop(int amt, int* dest, SlotType slot_type) {
     assert(amt > 0);
-    
+
     bool cond;
     if(slot_type == SlotType::Decode) cond = top_ - free_stack_.begin() >= amt - 1;
     else if(slot_type == SlotType::Prefill) {
         long free_top = top_ - free_stack_.begin();
-        long reserve  = (long)(free_stack_.size() * EMERGENCY_RESERVE_PCTG) / 100;
+        long reserve  = emergencyReserve();
         cond = free_top - reserve >= amt - 1;
     }
-    
+
     if(cond) {
         std::copy(top_ - amt + 1, top_ + 1, dest);
         top_ -= amt;
@@ -36,6 +36,14 @@ void FreeStack::multipush(int amt, int* src) {
 
     std::copy(src, src + amt, top_ + 1);
     top_ += amt;
+}
+
+long FreeStack::capacity() const {
+  return static_cast<long>(free_stack_.size());
+}
+
+long FreeStack::emergencyReserve() const {
+  return (capacity() * EMERGENCY_RESERVE_PCTG) / 100;
 }
 
 BlockManager::BlockManager(int max_sequences, int max_blocks_per_seq, int total_blocks, int* gpu_block_table)
@@ -66,6 +74,10 @@ void BlockManager::deallocate(int slot) {
     int* block_table_slot = block_table_.data() + slot * max_blocks_per_seq_;
     free_blocks_.multipush(using_count_[slot], block_table_slot);
     using_count_[slot] = 0;
+}
+
+long BlockManager::maxPrefillBlocks() const {
+    return std::min<long>(max_blocks_per_seq_, free_blocks_.capacity() - free_blocks_.emergencyReserve());
 }
 
 void BlockManager::syncBlockTableToGPU(int slot) {

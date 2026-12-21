@@ -22,6 +22,8 @@ class FreeStack {
   FreeStack(int sz); // sz is the total number of blocks carved out of the kv cache
   [[nodiscard]] AllocResult multipop(int amt, int* dest, SlotType slot_type);
   void multipush(int amt, int* src);
+  long capacity() const;
+  long emergencyReserve() const;
 };
 
 class BlockManager {
@@ -37,6 +39,7 @@ class BlockManager {
   BlockManager(int max_sequences, int max_blocks_per_seq, int total_blocks, int* gpu_block_table);
   [[nodiscard]] AllocResult allocate(int slot, int amt, SlotType slot_type);
   void deallocate(int slot);
+  long maxPrefillBlocks() const;
 
   // slot = -1 means copy whole block table
   // Any other valid non-negative integer input causes only the block table entries for that slot to get copied over to the gpu table

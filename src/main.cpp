@@ -16,6 +16,7 @@
 #include <vector>
 #include <atomic>
 #include <thread>
+#include <optional>
 #include "kernels.cuh"
 #include "config.h"
 #include "runtime.h"
@@ -88,7 +89,8 @@ void run_engine_loop (
 ) {
   std::vector<SlotState> slots(MAX_SEQUENCES);
   BlockManager block_manager(MAX_SEQUENCES, MAX_BLOCKS_PER_SEQ, TOTAL_BLOCKS, buf.gpu_block_table);
-  int next_prefill_slot = 0;
+  int active_prefill_slot = -1;
+  std::optional<ClientRequest> head_req;
 
   auto retire_slot = [&](int s, const char* reason) {
     std::string final_text = tokenizer->Decode(slots[s].generated);
@@ -106,47 +108,6 @@ void run_engine_loop (
   };
 
   while(g_engine_running) {
-    for(int s{0}; s < MAX_SEQUENCES; s++) {
-      if(slots[s].active) continue;
-
-      ClientRequest req;
-      if(!g_request_queue.pop(req, false)) break;
-
-      int prompt_len = req.tokens.size();
-      if(prompt_len == 0) continue;
-
-      if(prompt_len > MAX_PROMPT_LEN) {
-        std::cerr << "Prompt of " << prompt_len << " tokens exceeds MAX_PROMPT_LEN\n";
-        if(req.on_token) {
-          req.on_token("\n[Error: Request dropped during prefill (likely exceeds max context length)]", true);
-        }
-        std::cerr << "[Engine] Request " << req.id << " dropped during prefill.\n";
-        continue;
-      }
-
-      int first_chunk = std::min(cfg.prefill_chunk_size, prompt_len);
-      int blocks_required = (first_chunk + BLOCK_TOKEN_COUNT - 1) / BLOCK_TOKEN_COUNT;
-      auto res = block_manager.allocate(s, blocks_required, SlotType::Prefill);
-      if(res == AllocResult::InsufficientBlocks) {
-        g_request_queue.push(std::move(req));
-        break;
-      }
-
-      slots[s] = SlotState{};
-      slots[s].active = true;
-      slots[s].is_prefilling = true;
-      slots[s].prefill_offset = 0;
-      slots[s].allocated_blocks = blocks_required;
-      slots[s].prompt_len = prompt_len;
-      slots[s].seq_len = 0;
-      slots[s].max_tokens = req.max_tokens;
-      slots[s].prompt_tokens = std::move(req.tokens);
-      slots[s].id = req.id;
-      slots[s].prompt_text = req.raw_text;
-      slots[s].on_token_callback = req.on_token;
-      slots[s].arrival_time = req.arrival_time;
-    }
-
     UnifiedBatch batch;
 
     for(int s = 0; s < MAX_SEQUENCES; s++) {
@@ -169,22 +130,75 @@ void run_engine_loop (
 
     int step_budget = std::min(cfg.prefill_chunk_size, MAX_PROMPT_LEN);
     int prefill_budget = std::max(0, step_budget - (int)batch.decode_slots.size());
-    int start_slot = next_prefill_slot;
 
-    for(int offset = 0; offset < MAX_SEQUENCES && prefill_budget > 0; offset++) {
-      int s = (start_slot + offset) % MAX_SEQUENCES;
-      if(!slots[s].active || !slots[s].is_prefilling) continue;
+    while(prefill_budget > 0) {
+      if(active_prefill_slot == -1) {
+        int free_slot = -1;
+        for(int s = 0; s < MAX_SEQUENCES; s++) {
+          if(!slots[s].active) {
+            free_slot = s;
+            break;
+          }
+        }
+        if(free_slot == -1) break;
 
+        ClientRequest req;
+        if(head_req.has_value()) {
+          req = std::move(*head_req);
+          head_req.reset();
+        } else if(!g_request_queue.pop(req, false)) {
+          break;
+        }
+
+        int prompt_len = (int)req.tokens.size();
+        if(prompt_len == 0) continue;
+
+        if(prompt_len > MAX_PROMPT_LEN) {
+          std::cerr << "Prompt of " << prompt_len << " tokens exceeds MAX_PROMPT_LEN\n";
+          if(req.on_token) {
+            req.on_token("\n[Error: Request dropped during prefill (likely exceeds max context length)]", true);
+          }
+          std::cerr << "[Engine] Request " << req.id << " dropped during prefill.\n";
+          continue;
+        }
+
+        int blocks_required = (prompt_len + BLOCK_TOKEN_COUNT - 1) / BLOCK_TOKEN_COUNT;
+        if(blocks_required > block_manager.maxPrefillBlocks()) {
+          std::cerr << "Prompt of " << prompt_len << " tokens requires " << blocks_required
+                    << " blocks, exceeds prefill KV capacity of "
+                    << block_manager.maxPrefillBlocks() << "\n";
+          if(req.on_token) {
+            req.on_token("\n[Error: Request dropped during prefill (exceeds KV cache capacity)]", true);
+          }
+          std::cerr << "[Engine] Request " << req.id << " dropped during prefill.\n";
+          continue;
+        }
+
+        auto res = block_manager.allocate(free_slot, blocks_required, SlotType::Prefill);
+        if(res == AllocResult::InsufficientBlocks) {
+          head_req = std::move(req);
+          break;
+        }
+
+        slots[free_slot] = SlotState{};
+        slots[free_slot].active = true;
+        slots[free_slot].is_prefilling = true;
+        slots[free_slot].prefill_offset = 0;
+        slots[free_slot].allocated_blocks = blocks_required;
+        slots[free_slot].prompt_len = prompt_len;
+        slots[free_slot].seq_len = 0;
+        slots[free_slot].max_tokens = req.max_tokens;
+        slots[free_slot].prompt_tokens = std::move(req.tokens);
+        slots[free_slot].id = req.id;
+        slots[free_slot].prompt_text = req.raw_text;
+        slots[free_slot].on_token_callback = req.on_token;
+        slots[free_slot].arrival_time = req.arrival_time;
+        active_prefill_slot = free_slot;
+      }
+
+      int s = active_prefill_slot;
       int remaining = slots[s].prompt_len - slots[s].prefill_offset;
       int chunk_len = std::min(prefill_budget, remaining);
-
-      int needed_total_blocks = (slots[s].prefill_offset + chunk_len + BLOCK_TOKEN_COUNT - 1) / BLOCK_TOKEN_COUNT;
-      int blocks_needed = needed_total_blocks - slots[s].allocated_blocks;
-      if(blocks_needed > 0) {
-        auto res = block_manager.allocate(s, blocks_needed, SlotType::Prefill);
-        if(res == AllocResult::InsufficientBlocks) continue;
-        slots[s].allocated_blocks = needed_total_blocks;
-      }
 
       int token_offset = (int)batch.token_ids.size();
       for(int i = 0; i < chunk_len; i++) {
@@ -196,7 +210,9 @@ void run_engine_loop (
 
       batch.prefills.push_back({s, slots[s].prefill_offset, chunk_len, token_offset});
       prefill_budget -= chunk_len;
-      next_prefill_slot = (s + 1) % MAX_SEQUENCES;
+      if(chunk_len == remaining) {
+        active_prefill_slot = -1;
+      }
     }
 
     if(batch.token_ids.empty()) {
