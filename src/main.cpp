@@ -16,6 +16,7 @@
 #include <vector>
 #include <atomic>
 #include <thread>
+#include <optional>
 #include "kernels.cuh"
 #include "config.h"
 #include "runtime.h"
@@ -88,6 +89,8 @@ void run_engine_loop (
 ) {
   std::vector<SlotState> slots(MAX_SEQUENCES);
   BlockManager block_manager(MAX_SEQUENCES, MAX_BLOCKS_PER_SEQ, TOTAL_BLOCKS, buf.gpu_block_table);
+  int active_prefill_slot = -1;
+  std::optional<ClientRequest> head_req;
 
   auto retire_slot = [&](int s, const char* reason) {
     std::string final_text = tokenizer->Decode(slots[s].generated);
@@ -104,49 +107,130 @@ void run_engine_loop (
     slots[s] = SlotState{};
   };
 
-
   while(g_engine_running) {
-    // Ingesting incoming requests
-    for(int s{0}; s < MAX_SEQUENCES; s++) {
-      if(slots[s].active) continue;
+    UnifiedBatch batch;
 
-      ClientRequest req;
-      // Non-blocking check for new requests
-      if(!g_request_queue.pop(req, false)) break;
+    for(int s = 0; s < MAX_SEQUENCES; s++) {
+      if(!slots[s].active || slots[s].is_prefilling) continue;
 
-      int prompt_len = req.tokens.size();
-      if(prompt_len > MAX_PROMPT_LEN) {
-        std::cerr << "Prompt of " << prompt_len << " tokens exceeds MAX_PROMPT_LEN\n";
-        if(req.on_token) {
-          req.on_token("\n[Error: Request dropped during prefill (likely exceeds max context length)]", true);
+      int pos = slots[s].seq_len;
+      int needed_total_blocks = (pos / BLOCK_TOKEN_COUNT) + 1;
+      int blocks_needed = needed_total_blocks - slots[s].allocated_blocks;
+      if(blocks_needed > 0) {
+        auto res = block_manager.allocate(s, blocks_needed, SlotType::Decode);
+        assert(res == AllocResult::Success);
+        slots[s].allocated_blocks = needed_total_blocks;
+      }
+
+      batch.decode_slots.push_back(s);
+      batch.token_ids.push_back(slots[s].last_token);
+      batch.positions.push_back(pos);
+      batch.slots.push_back(s);
+    }
+
+    int step_budget = std::min(cfg.prefill_chunk_size, MAX_PROMPT_LEN);
+    int prefill_budget = std::max(0, step_budget - (int)batch.decode_slots.size());
+
+    while(prefill_budget > 0) {
+      if(active_prefill_slot == -1) {
+        int free_slot = -1;
+        for(int s = 0; s < MAX_SEQUENCES; s++) {
+          if(!slots[s].active) {
+            free_slot = s;
+            break;
+          }
         }
-        std::cerr << "[Engine] Request " << req.id << " dropped during prefill.\n";
-        continue;
+        if(free_slot == -1) break;
+
+        ClientRequest req;
+        if(head_req.has_value()) {
+          req = std::move(*head_req);
+          head_req.reset();
+        } else if(!g_request_queue.pop(req, false)) {
+          break;
+        }
+
+        int prompt_len = (int)req.tokens.size();
+        if(prompt_len == 0) continue;
+
+        if(prompt_len > MAX_PROMPT_LEN) {
+          std::cerr << "Prompt of " << prompt_len << " tokens exceeds MAX_PROMPT_LEN\n";
+          if(req.on_token) {
+            req.on_token("\n[Error: Request dropped during prefill (likely exceeds max context length)]", true);
+          }
+          std::cerr << "[Engine] Request " << req.id << " dropped during prefill.\n";
+          continue;
+        }
+
+        int blocks_required = (prompt_len + BLOCK_TOKEN_COUNT - 1) / BLOCK_TOKEN_COUNT;
+        if(blocks_required > block_manager.maxPrefillBlocks()) {
+          std::cerr << "Prompt of " << prompt_len << " tokens requires " << blocks_required
+                    << " blocks, exceeds prefill KV capacity of "
+                    << block_manager.maxPrefillBlocks() << "\n";
+          if(req.on_token) {
+            req.on_token("\n[Error: Request dropped during prefill (exceeds KV cache capacity)]", true);
+          }
+          std::cerr << "[Engine] Request " << req.id << " dropped during prefill.\n";
+          continue;
+        }
+
+        auto res = block_manager.allocate(free_slot, blocks_required, SlotType::Prefill);
+        if(res == AllocResult::InsufficientBlocks) {
+          head_req = std::move(req);
+          break;
+        }
+
+        slots[free_slot] = SlotState{};
+        slots[free_slot].active = true;
+        slots[free_slot].is_prefilling = true;
+        slots[free_slot].prefill_offset = 0;
+        slots[free_slot].allocated_blocks = blocks_required;
+        slots[free_slot].prompt_len = prompt_len;
+        slots[free_slot].seq_len = 0;
+        slots[free_slot].max_tokens = req.max_tokens;
+        slots[free_slot].prompt_tokens = std::move(req.tokens);
+        slots[free_slot].id = req.id;
+        slots[free_slot].prompt_text = req.raw_text;
+        slots[free_slot].on_token_callback = req.on_token;
+        slots[free_slot].arrival_time = req.arrival_time;
+        active_prefill_slot = free_slot;
       }
-      int blocks_required = (prompt_len + BLOCK_TOKEN_COUNT - 1) / BLOCK_TOKEN_COUNT;
-      auto res = block_manager.allocate(s, blocks_required, SlotType::Prefill);
-      if(res == AllocResult::InsufficientBlocks) {
-        g_request_queue.push(std::move(req));
-        break; // since there is not much space left to accomodate prefills, break out of the prefill admission loop and let decodes go through to free up kv cache blocks
+
+      int s = active_prefill_slot;
+      int remaining = slots[s].prompt_len - slots[s].prefill_offset;
+      int chunk_len = std::min(prefill_budget, remaining);
+
+      int token_offset = (int)batch.token_ids.size();
+      for(int i = 0; i < chunk_len; i++) {
+        int pos = slots[s].prefill_offset + i;
+        batch.token_ids.push_back(slots[s].prompt_tokens[pos]);
+        batch.positions.push_back(pos);
+        batch.slots.push_back(s);
       }
 
-      block_manager.syncBlockTableToGPU(s);
-      prefill(req.tokens, prompt_len, s, cfg, weights, quantized_weights,
-              cublas_handle, buf, slots);
+      batch.prefills.push_back({s, slots[s].prefill_offset, chunk_len, token_offset});
+      prefill_budget -= chunk_len;
+      if(chunk_len == remaining) {
+        active_prefill_slot = -1;
+      }
+    }
 
-      slots[s].id = req.id;
-      slots[s].prompt_text = req.raw_text;
-      slots[s].on_token_callback = req.on_token; // Store callback
+    if(batch.token_ids.empty()) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(2));
+      continue;
+    }
 
-      // transfer time stamp from queue to the active slot
-      slots[s].arrival_time = req.arrival_time;
+    block_manager.syncBlockTableToGPU();
+    forwardStep(batch, slots, cfg, weights, quantized_weights, cublas_handle, buf);
+
+    for(const PrefillChunk& pc : batch.prefills) {
+      int s = pc.slot;
+      if(slots[s].is_prefilling) continue;
 
       recorder.onPrefill(s, slots[s]);
+      std::cerr << "[Engine] Slot " << s << " prefilled " << slots[s].prompt_len << " tokens\n";
 
-      std::cerr << "[Engine] Slot " << s << " prefilled " << prompt_len << " tokens\n";
-
-      const char* reason = finishReason(slots[s], req.max_tokens);
-
+      const char* reason = finishReason(slots[s], slots[s].max_tokens);
       if(!slots[s].generated.empty() && slots[s].on_token_callback) {
         bool is_stop = (reason != nullptr && std::string(reason) == "stop");
         if(!is_stop) {
@@ -159,48 +243,23 @@ void run_engine_loop (
       if(reason) retire_slot(s, reason);
     }
 
-    int num_active = 0;
-    for(const SlotState& s: slots) {
-      if(s.active) num_active++;
-    }
+    if(!batch.decode_slots.empty()) {
+      recorder.onDecodeStep(slots);
 
-    if(num_active == 0) {
-      std::this_thread::sleep_for(std::chrono::milliseconds(2));
-      continue;
-    }
-    
-    DecodeBatch decode_batch;
-    for(int s = 0; s < MAX_SEQUENCES; s++) {
-    if(!slots[s].active) continue;
-      decode_batch.active.push_back(s);
-      decode_batch.batch_tokens.push_back(slots[s].last_token);
-      decode_batch.batch_positions.push_back(slots[s].seq_len); // where this token lands in its cache
-      if((slots[s].seq_len) % BLOCK_TOKEN_COUNT == 0) {
-        auto res = block_manager.allocate(s, 1, SlotType::Decode);
-        assert(res == AllocResult::Success);
-      }
-    }
-    block_manager.syncBlockTableToGPU();
-    decode(slots, cfg, weights, quantized_weights, cublas_handle, buf, decode_batch);
+      for(int s : batch.decode_slots) {
+        const char* reason = finishReason(slots[s], slots[s].max_tokens);
 
-    recorder.onDecodeStep(slots);
-
-    for(int s{0}; s < MAX_SEQUENCES; s++) {
-      if(!slots[s].active) continue;
-
-      const char* reason = finishReason(slots[s], cfg.max_new_tokens);
-
-      // Stream last token to the request callback
-      if(!slots[s].generated.empty() && slots[s].on_token_callback) {
-        bool is_stop = (reason != nullptr && std::string(reason) == "stop");
-        if(!is_stop) {
-          int last_token_id = slots[s].generated.back();
-          std::string token_str = tokenizer->Decode({last_token_id});
-          slots[s].on_token_callback(token_str, false);
+        if(!slots[s].generated.empty() && slots[s].on_token_callback) {
+          bool is_stop = (reason != nullptr && std::string(reason) == "stop");
+          if(!is_stop) {
+            int last_token_id = slots[s].generated.back();
+            std::string token_str = tokenizer->Decode({last_token_id});
+            slots[s].on_token_callback(token_str, false);
+          }
         }
-      }
 
-      if(reason) retire_slot(s, reason);
+        if(reason) retire_slot(s, reason);
+      }
     }
   }
 }

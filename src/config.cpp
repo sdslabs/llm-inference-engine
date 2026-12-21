@@ -9,21 +9,22 @@ namespace fs = std::filesystem;
 static void usage(const char* prog) {
   std::cerr
     << "Usage: " << prog << " <model.safetensors> <tokenizer.json> <prompts.txt> [options]\n\n"
-    << "  [prompts.txt]            required for batch/scoring, omitted for --server\n"
-    << "                           one prompt per line, plain text. blank lines are skipped.\n"
-    << "                           \\n \\r \\t \\\\ are unescaped, so a prompt can span lines\n\n"
-    << "  --max-new-tokens <n>     default " << MAX_NEW_TOKENS_GENERATED << "\n"
-    << "  --top-k <n>              default " << DEFAULT_TOP_K << ", max " << MAX_TOP_K << "\n"
-    << "  --temperature <f>        default " << TEMPERATURE << "\n"
-    << "  --exp-seq-len <n>        default " << MAX_SEQ_LEN / 2 << "\n"
-    << "  --vram-percentage <n>    percentage of memory allocated to kv-cache from the vram\n"
-    << "                           left after loading model weights and static buffers in memory\n" 
-    << "  --greedy                 argmax sampling, same as --top-k 1\n"
-    << "  --seed <n>               seed the sampler, default nondeterministic\n"
-    << "  --score                  emit per token logprobs instead of generating\n"
-    << "  --quantized              load a per-row INT8 checkpoint\n"
-    << "  --quantize_save          quantize weights to INT8 and save as safetensor\n"
-    << "  --output <file.jsonl>    default stdout\n";
+    << "  [prompts.txt]              required for batch/scoring, omitted for --server\n"
+    << "                             one prompt per line, plain text. blank lines are skipped.\n"
+    << "                             \\n \\r \\t \\\\ are unescaped, so a prompt can span lines\n\n"
+    << "  --max-new-tokens <n>       default " << MAX_NEW_TOKENS_GENERATED << "\n"
+    << "  --top-k <n>                default " << DEFAULT_TOP_K << ", max " << MAX_TOP_K << "\n"
+    << "  --temperature <f>          default " << TEMPERATURE << "\n"
+    << "  --prefill-chunk-size <n>   default " << DEFAULT_PREFILL_CHUNK_SIZE << "\n"
+    << "  --exp-seq-len <n>          default " << MAX_SEQ_LEN / 2 << "\n"
+    << "  --vram-percentage <n>      percentage of memory allocated to kv-cache from the vram\n"
+    << "                             left after loading model weights and static buffers in memory\n"
+    << "  --greedy                   argmax sampling, same as --top-k 1\n"
+    << "  --seed <n>                 seed the sampler, default nondeterministic\n"
+    << "  --score                    emit per token logprobs instead of generating\n"
+    << "  --quantized                load a per-row INT8 checkpoint\n"
+    << "  --quantize_save            quantize weights to INT8 and save as safetensor\n"
+    << "  --output <file.jsonl>      default stdout\n";
 }
 
 static std::string unescape(const std::string& line) {
@@ -106,6 +107,9 @@ ParseResult parseArgs(int argc, char* argv[], Config& cfg) {
       } else if(arg == "--temperature") {
         std::string v = value("--temperature");
         if(!v.empty()) cfg.temperature = std::stof(v);
+      } else if(arg == "--prefill-chunk-size") {
+        std::string v = value("--prefill-chunk-size");
+        if(!v.empty()) cfg.prefill_chunk_size = std::stoi(v);
       } else if(arg == "--seed") {
         std::string v = value("--seed");
         if(!v.empty()) { cfg.seed = std::stoull(v); cfg.seeded = true; }
@@ -186,6 +190,11 @@ ParseResult parseArgs(int argc, char* argv[], Config& cfg) {
     return ParseResult::Error;
   }
 
+  if(cfg.prefill_chunk_size < 1 || cfg.prefill_chunk_size > MAX_PROMPT_LEN) {
+    std::cerr << "--prefill-chunk-size must be between 1 and " << MAX_PROMPT_LEN << "\n";
+    return ParseResult::Error;
+  }
+
   if(cfg.expected_seq_len < 1) {
     std::cerr << "--exp-seq-len must be atleast 1.\n";
     return ParseResult::Error;
@@ -194,7 +203,7 @@ ParseResult parseArgs(int argc, char* argv[], Config& cfg) {
   if(cfg.vram_percentage <= 0 || cfg.vram_percentage > 100) {
     std::cerr << "--vram-percentage has to lie in the range from 1 to 100.\n";
     return ParseResult::Error;
-  } 
+  }
 
   return ParseResult::Ok;
 }

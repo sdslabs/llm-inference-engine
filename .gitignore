@@ -8,6 +8,7 @@ test.sh
 .env
 /eval/__pycache__
 /nob
+nob.old
 prompts.txt
 profile.nsys-rep
 profile.DiagnosticsSummary.html

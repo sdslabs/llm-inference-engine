@@ -49,6 +49,9 @@ constexpr int GQA_Q_TO_K_RATIO = 4;            // query head index / this = its 
 #ifndef ENGINE_DEFAULT_MAX_NEW_TOKENS
 #error "ENGINE_DEFAULT_MAX_NEW_TOKENS not defined, build with ./nob"
 #endif
+#ifndef ENGINE_DEFAULT_PREFILL_CHUNK_SIZE
+#error "ENGINE_DEFAULT_PREFILL_CHUNK_SIZE not defined, build with ./nob"
+#endif
 
 constexpr int TOP_K = ENGINE_DEFAULT_TOP_K;
 
@@ -61,18 +64,19 @@ constexpr int MAX_PROMPT_LEN = ENGINE_MAX_PROMPT_LEN;
 constexpr int MAX_SEQ_LEN = ENGINE_MAX_SEQ_LEN;
 constexpr int MAX_NUM_THREAD = ENGINE_MAX_NUM_THREAD;
 constexpr int MAX_TOP_K = ENGINE_MAX_TOP_K;
-constexpr int BLOCK_TOKEN_COUNT = 16; // number of tokens whose kv cache data is stored in one block 
+constexpr int BLOCK_TOKEN_COUNT = 16; // number of tokens whose kv cache data is stored in one block
 // the formula used below calculates ceil(MAX_SEQ_LEN / BLOCK_TOKEN_COUNT)
 constexpr int MAX_BLOCKS_PER_SEQ = (MAX_SEQ_LEN + BLOCK_TOKEN_COUNT - 1) / BLOCK_TOKEN_COUNT; // maximum number of blocks allocatable for a user's request
 constexpr size_t KV_SLAB_ELEMS = (size_t)NUM_K_HEADS * BLOCK_TOKEN_COUNT * HEAD_DIM;
 constexpr float INF = 1e18;          // stand in for infinity in the causal mask
-inline int TOTAL_BLOCKS {}; 
+inline int TOTAL_BLOCKS {};
 inline int MAX_SEQUENCES {};
 
 // starting values for the CLI flags, overridable per run
 constexpr int MAX_NEW_TOKENS_GENERATED = ENGINE_DEFAULT_MAX_NEW_TOKENS;
 constexpr int DEFAULT_TOP_K = ENGINE_DEFAULT_TOP_K;
 constexpr float TEMPERATURE = ENGINE_DEFAULT_TEMPERATURE;
+constexpr int DEFAULT_PREFILL_CHUNK_SIZE = ENGINE_DEFAULT_PREFILL_CHUNK_SIZE;
 
 // Flash Attention
 constexpr int FA_BR = 32;         // query rows per block
@@ -118,6 +122,7 @@ static_assert(MAX_TOP_K <= MAX_NUM_THREAD,
               "topKSample reduces over one block per row");
 static_assert(TEMPERATURE > 0.0f, "temperature divides the logits");
 static_assert(MAX_NEW_TOKENS_GENERATED >= 1, "must generate at least one token");
+static_assert(DEFAULT_PREFILL_CHUNK_SIZE >= 1 && DEFAULT_PREFILL_CHUNK_SIZE <= MAX_PROMPT_LEN, "must be a proper value");
 
 inline float *d_cos_table = nullptr; // [max_seq_len, head_dim]
 inline float *d_sin_table = nullptr; // [max_seq_len, head_dim]
@@ -140,6 +145,9 @@ void flashAttentionPrefill(const bf16* q, const bf16* k, const bf16* v,
                            bf16* out, int num_tokens);
 void flashAttentionPrefillWmma(const bf16* q, const bf16* k, const bf16* v,
                                bf16* out, int num_tokens);
+void pagedFlashAttentionPrefillWmma(roPtr<bf16> kv_cache, roPtr<int> block_table, roPtr<bf16> q,
+                                    bf16* out, int layer, int slot, int start_pos,
+                                    int chunk_len, int total_blocks);
 
 // decode
 void ropeDecode(bf16* input, const int* positions, int num_rows, int proj_dim);

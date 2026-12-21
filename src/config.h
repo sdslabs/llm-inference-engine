@@ -16,6 +16,7 @@ struct Config {
   int top_k = DEFAULT_TOP_K;
   int expected_seq_len = MAX_SEQ_LEN / 2; // expected average sequence length per request; default value set to half of max seq len by assuming a uniform distribution of seq lengths
   int vram_percentage = 85;
+  int prefill_chunk_size = DEFAULT_PREFILL_CHUNK_SIZE;
   float temperature = TEMPERATURE;
   bool greedy = false;
 
